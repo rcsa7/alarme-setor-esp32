@@ -1,0 +1,958 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Alarme Setor ESP32</title>
+  <style>
+    :root {
+      --bg-1: #e8f4ff;
+      --bg-2: #f9fbff;
+      --card: #ffffff;
+      --ink: #162032;
+      --muted: #5b6678;
+      --line: #d5deeb;
+      --brand: #0f62fe;
+      --brand-2: #0043ce;
+      --danger: #da1e28;
+      --warn: #ff832b;
+      --ok: #198038;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      color: var(--ink);
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      background:
+        radial-gradient(1200px 600px at 100% -20%, #d0e7ff 0%, transparent 60%),
+        radial-gradient(1000px 600px at -10% 100%, #d9f8ef 0%, transparent 55%),
+        linear-gradient(180deg, var(--bg-1), var(--bg-2));
+      min-height: 100vh;
+      padding: 16px;
+    }
+
+    .shell {
+      max-width: 860px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      box-shadow: 0 14px 34px rgba(22, 32, 50, 0.10);
+      overflow: hidden;
+    }
+
+    .hero {
+      padding: 18px 20px;
+      background: linear-gradient(130deg, #0f62fe, #3d8bff);
+      color: #ffffff;
+    }
+
+    .hero h1 {
+      margin: 0;
+      font-size: 1.25rem;
+      letter-spacing: 0.02em;
+    }
+
+    .hero p {
+      margin: 6px 0 0;
+      opacity: 0.92;
+      font-size: 0.92rem;
+    }
+
+    .hero-version {
+      margin-top: 8px;
+      display: inline-block;
+      border: 1px solid rgba(255, 255, 255, 0.5);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      background: rgba(255, 255, 255, 0.15);
+    }
+
+    .content {
+      padding: 18px;
+      display: grid;
+      gap: 14px;
+    }
+
+    .status-grid {
+      display: grid;
+      gap: 10px;
+      grid-template-columns: repeat(3, minmax(180px, 1fr));
+    }
+
+    .tile {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 10px;
+      background: linear-gradient(180deg, #fff, #f7fbff);
+      font-weight: 700;
+      text-align: center;
+    }
+
+    button.tile {
+      width: 100%;
+      color: inherit;
+      font: inherit;
+      cursor: pointer;
+    }
+
+    button.tile:hover { border-color: var(--brand); }
+    button.tile:focus-visible { outline: 3px solid #8bc3f7; outline-offset: 2px; }
+
+    .pill {
+      display: inline-block;
+      margin-top: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      font-size: 0.82rem;
+      color: var(--muted);
+      background: #eef4ff;
+    }
+
+    #time-pill {
+      font-size: 1.08rem;
+      letter-spacing: 0.08em;
+      font-family: Consolas, "Courier New", monospace;
+      color: #0b3a6f;
+      background: #e9f3ff;
+    }
+
+    .pill.ok { color: #fff; background: var(--ok); border-color: var(--ok); }
+    .pill.danger { color: #fff; background: var(--danger); border-color: var(--danger); }
+
+    .panel {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #fdfefe;
+      padding: 12px;
+    }
+
+    .panel h2 {
+      margin: 0 0 8px;
+      font-size: 1rem;
+    }
+
+    .sector-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .sector {
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid #c6d3e5;
+      background: #eef3fb;
+      color: #3c4658;
+      font-weight: 700;
+      font-size: 0.85rem;
+    }
+
+    .sector.violated {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #fff;
+      animation: blink 1s step-end infinite;
+    }
+
+    @keyframes blink {
+      50% { opacity: 0.35; }
+    }
+
+    form {
+      display: grid;
+      gap: 8px;
+    }
+
+    label {
+      font-size: 0.9rem;
+      font-weight: 700;
+      margin-top: 6px;
+    }
+
+    input {
+      width: 100%;
+      border: 1px solid #bfd0e8;
+      border-radius: 10px;
+      padding: 10px;
+      font-size: 0.95rem;
+      outline: none;
+    }
+
+    input:focus {
+      border-color: #0f62fe;
+      box-shadow: 0 0 0 2px rgba(15, 98, 254, 0.2);
+    }
+
+    .priority-toggle {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .priority-toggle input {
+      width: 18px;
+      height: 18px;
+      padding: 0;
+      flex: 0 0 18px;
+    }
+
+    .btn {
+      border: 0;
+      border-radius: 10px;
+      padding: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .btn-save { background: var(--brand); color: #fff; }
+    .btn-save:hover { background: var(--brand-2); }
+
+    .btn-warning { background: var(--warn); color: #121212; }
+    .btn-danger { background: var(--danger); color: #fff; }
+
+    .btn-secondary { background: #4e5d78; color: #fff; }
+    .btn-secondary:hover { background: #3f4c64; }
+
+    .row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(160px, 1fr));
+      gap: 10px;
+    }
+
+    .quick-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(160px, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .links {
+      text-align: center;
+      font-weight: 700;
+      color: var(--muted);
+    }
+
+    .links a {
+      color: var(--brand-2);
+      text-decoration: none;
+    }
+
+    .tiny {
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 0.83rem;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 8px;
+      font-size: 0.9rem;
+    }
+
+    th, td {
+      border-bottom: 1px solid #d8e3f2;
+      padding: 8px;
+      text-align: left;
+      white-space: nowrap;
+    }
+
+    th {
+      color: #1f3b66;
+      background: #eef4ff;
+    }
+
+    .chk {
+      width: 18px;
+      height: 18px;
+    }
+
+    details {
+      border: 1px dashed #c4d4ea;
+      border-radius: 10px;
+      padding: 8px;
+      background: #f8fbff;
+    }
+
+    .sensor-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-top: 8px;
+    }
+
+    .sensor-card {
+      border: 2px solid var(--line);
+      border-radius: 12px;
+      padding: 10px 8px;
+      text-align: center;
+      background: #f5f9ff;
+      transition: background 0.25s, border-color 0.25s;
+    }
+
+    .sensor-card .sc-label {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .sensor-card .sc-status {
+      font-weight: 700;
+      font-size: 1rem;
+      border-radius: 999px;
+      padding: 4px 12px;
+      display: inline-block;
+      background: #d9ead3;
+      color: #198038;
+    }
+
+    .sensor-test-btn {
+      margin-top: 8px;
+      border: 1px solid #9cb8e8;
+      background: #eef4ff;
+      color: #1f3b66;
+      border-radius: 8px;
+      padding: 6px 8px;
+      cursor: pointer;
+      font-size: 0.78rem;
+      font-weight: 700;
+      width: 100%;
+    }
+
+    .sensor-test-btn:hover {
+      background: #dce9ff;
+    }
+
+    .sensor-card.open {
+      border-color: var(--danger);
+      background: #fff0f1;
+    }
+
+    .sensor-card.open .sc-status {
+      background: var(--danger);
+      color: #fff;
+      animation: blink 0.7s step-end infinite;
+    }
+
+    .pulse-indicator {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #ccc;
+      vertical-align: middle;
+      margin-right: 6px;
+      transition: background 0.2s;
+    }
+
+    .pulse-indicator.on { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+
+    @media (max-width: 480px) {
+      .sensor-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 700;
+      color: #1a3f73;
+    }
+
+    @media (max-width: 740px) {
+      .status-grid { grid-template-columns: 1fr; }
+      .row { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <h1>Alarme Setor ESP32</h1>
+      <p>Painel de controle e monitoramento em tempo real</p>
+      <div id="fw-version-pill" class="hero-version">FW: --</div>
+    </header>
+
+    <section class="content">
+      <div class="status-grid">
+        <div class="tile">Hora Atual<div id="time-pill" class="pill">--:--:--</div></div>
+        <div class="tile">Sistema<div id="armed-pill" class="pill">DESARMADO</div></div>
+        <div class="tile">Alarme<div id="alarm-pill" class="pill">NORMAL</div></div>
+      </div>
+
+      <div class="status-grid">
+        <div class="tile">Fonte Agenda<div id="source-pill" class="pill">fallback</div></div>
+        <div class="tile">Armar Ativo<div id="active-arm-pill" class="pill">--:--</div></div>
+        <div class="tile">Desarmar Ativo<div id="active-disarm-pill" class="pill">--:--</div></div>
+      </div>
+
+      <div class="status-grid">
+        <div class="tile">Estado Esperado<div id="expected-pill" class="pill">--</div></div>
+        <button id="schedule-diagnostic-btn" class="tile" type="button" title="Abrir diagnostico da agenda">Verificacao Agenda &#128269;<div id="schedule-check-pill" class="pill">--</div></button>
+        <button id="connection-diagnostic-btn" class="tile" type="button" title="Abrir diagnostico da conexao">Conexao ESP32 &#128269;<div id="connection-pill" class="pill">AGUARDANDO</div></button>
+      </div>
+
+      <div class="panel">
+        <h2>Setores</h2>
+        <div class="sector-row">
+          <span class="sector" id="sector-1">Setor 1 (GPIO 32)</span>
+          <span class="sector" id="sector-2">Setor 2 (GPIO 33)</span>
+          <span class="sector" id="sector-3">Setor 3 (GPIO 27)</span>
+          <span class="sector" id="sector-4">Setor 4 (GPIO 13)</span>
+          <span class="sector" id="sector-5">Setor 5 (GPIO 16)</span>
+          <span class="sector" id="sector-6">Setor 6 (GPIO 17)</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>&#128270; Teste de Setores e Rele</h2>
+        <div class="tiny">Leitura em tempo real dos reed switches, independente do sistema armado. Setor vermelho = contato aberto (sensor acionado).</div>
+        <div class="sensor-grid">
+          <div class="sensor-card" id="sc-1"><div class="sc-label">Setor 1 &bull; GPIO 32</div><span class="sc-status" id="sc-st-1">FECHADO</span><button class="sensor-test-btn" data-sector="1">Testar S1 (GPIO32)</button></div>
+          <div class="sensor-card" id="sc-2"><div class="sc-label">Setor 2 &bull; GPIO 33</div><span class="sc-status" id="sc-st-2">FECHADO</span><button class="sensor-test-btn" data-sector="2">Testar S2 (GPIO33)</button></div>
+          <div class="sensor-card" id="sc-3"><div class="sc-label">Setor 3 &bull; GPIO 27</div><span class="sc-status" id="sc-st-3">FECHADO</span><button class="sensor-test-btn" data-sector="3">Testar S3 (GPIO27)</button></div>
+          <div class="sensor-card" id="sc-4"><div class="sc-label">Setor 4 &bull; GPIO 13</div><span class="sc-status" id="sc-st-4">FECHADO</span><button class="sensor-test-btn" data-sector="4">Testar S4 (GPIO13)</button></div>
+          <div class="sensor-card" id="sc-5"><div class="sc-label">Setor 5 &bull; GPIO 16</div><span class="sc-status" id="sc-st-5">FECHADO</span><button class="sensor-test-btn" data-sector="5">Testar S5 (GPIO16)</button></div>
+          <div class="sensor-card" id="sc-6"><div class="sc-label">Setor 6 &bull; GPIO 17</div><span class="sc-status" id="sc-st-6">FECHADO</span><button class="sensor-test-btn" data-sector="6">Testar S6 (GPIO17)</button></div>
+        </div>
+        <div style="margin-top:12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <button id="test-pulse-btn" class="btn btn-warning" type="button">&#9889; Acionar Pulso (GPIO4)</button>
+          <span style="font-size:0.88rem;color:var(--muted);"><span class="pulse-indicator" id="pulse-dot"></span>Rele Pulso: <strong id="pulse-relay-label">OFF</strong></span>
+        </div>
+        <div class="tiny" style="margin-top:6px;">O acionamento do pulso arma o sistema. Certifique-se de que os setores estao normais antes.</div>
+      </div>
+
+      <div class="panel">
+        <h2>Configuracao Base (Fallback)</h2>
+        <div class="tiny">Pode ser desligada. Quando habilitada, e usada se nao houver regra ativa de semana/mes.</div>
+        <form id="cfg-form" action="/api/config/update" method="POST">
+          <label class="priority-toggle"><input type="checkbox" id="fallback_enabled" name="fallback_enabled" value="1" /> Habilitar configuracao base</label>
+
+          <label for="arm_time">Hora de Armar</label>
+          <input type="time" id="arm_time" name="arm_time" required />
+
+          <label for="disarm_time">Hora de Desarmar</label>
+          <input type="time" id="disarm_time" name="disarm_time" required />
+
+          <label class="priority-toggle"><input type="checkbox" id="fallback_priority" name="fallback_priority" value="1" /> Priorizar configuracao base</label>
+          <div class="tiny">Quando ligada, a base vence sem apagar ou alterar as regras semanais e mensais.</div>
+
+          <label for="pulse_duration">Duracao Pulso/Teste (segundos)</label>
+          <input type="number" id="pulse_duration" name="pulse_duration" min="1" max="60" required />
+
+          <label for="cycle_on">Duracao Ciclo Ligado (ms)</label>
+          <input type="number" id="cycle_on" name="cycle_on" min="100" max="5000" required />
+
+          <label for="cycle_off">Duracao Ciclo Desligado (ms)</label>
+          <input type="number" id="cycle_off" name="cycle_off" min="100" max="5000" required />
+
+          <label for="timeout_s">Timeout Alarme (segundos)</label>
+          <input type="number" id="timeout_s" name="timeout_s" min="10" max="3600" required />
+
+          <button class="btn btn-save" type="submit">Salvar Configuracoes</button>
+        </form>
+      </div>
+
+      <div class="panel">
+        <h2>Agendamento Semanal</h2>
+          <details>
+            <summary>Mostrar regras da semana</summary>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Dia</th>
+                    <th>Intervalo</th>
+                    <th>Ativo</th>
+                    <th>Armar</th>
+                    <th>Desarmar</th>
+                  </tr>
+                </thead>
+                <tbody id="weekly-body"></tbody>
+              </table>
+            </div>
+          </details>
+      </div>
+
+      <div class="panel">
+        <h2>Agendamento Mensal (1..31)</h2>
+        <details>
+          <summary>Mostrar regras do mes</summary>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Dia</th>
+                  <th>Intervalo</th>
+                  <th>Ativo</th>
+                  <th>Armar</th>
+                  <th>Desarmar</th>
+                </tr>
+              </thead>
+              <tbody id="monthly-body"></tbody>
+            </table>
+          </div>
+        </details>
+        <div class="tiny">A fonte do dia usa todos os intervalos ativos. Ordem: mensal, semanal e base habilitada.</div>
+        <button id="save-schedule-btn" class="btn btn-save" type="button">Salvar Agendamento Semana e Mes</button>
+      </div>
+
+      <div class="panel">
+        <h2>Funcoes Rapidas de Agenda</h2>
+        <div class="tiny">Use para preencher a semana e o mes inteiro com horarios em poucos cliques.</div>
+
+        <div class="row">
+          <div>
+            <label for="quick_arm">Armar (HH:MM)</label>
+            <input type="time" id="quick_arm" value="22:00" />
+          </div>
+          <div>
+            <label for="quick_disarm">Desarmar (HH:MM)</label>
+            <input type="time" id="quick_disarm" value="06:00" />
+          </div>
+        </div>
+
+        <div class="quick-grid">
+          <button id="apply-week-all-btn" class="btn btn-secondary" type="button">Aplicar Semana Inteira (Dom-Sab)</button>
+          <button id="apply-workdays-btn" class="btn btn-secondary" type="button">Aplicar Dias Uteis (Seg-Sex)</button>
+          <button id="apply-weekend-btn" class="btn btn-secondary" type="button">Aplicar Fim de Semana (Sab-Dom)</button>
+          <button id="clear-week-btn" class="btn btn-warning" type="button">Limpar Regras Semanais</button>
+          <button id="apply-month-all-btn" class="btn btn-secondary" type="button">Aplicar Mes Inteiro (1..31)</button>
+          <button id="clear-month-btn" class="btn btn-warning" type="button">Limpar Regras Mensais</button>
+        </div>
+      </div>
+
+      <div class="row">
+        <button id="ack-btn" class="btn btn-danger" type="button">Reconhecer/Silenciar Alarme</button>
+        <button id="pulse-btn" class="btn btn-warning" type="button">Acionar Pulso/Teste GPIO4</button>
+      </div>
+
+      <button id="alarm-test-btn" class="btn btn-warning" type="button">Testar Rele Alarme GPIO25</button>
+
+      <div class="links">
+        <a href="/diag">Diagnostico</a>
+        |
+        <a href="/update">OTA Web (/update)</a>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const DEFAULT_CONTROL_USER = 'admin';
+    const DEFAULT_CONTROL_PASS = 'admin';
+    let authHeader = '';
+    let scheduleSlotsPerDay = 3;
+    let lastStatusSuccessMs = 0;
+    let statusRequestActive = false;
+    const REQUEST_TIMEOUT_MS = 6000;
+    const WEEK_DAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sab'];
+
+    async function fetchWithTimeout(resource, options = {}) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        return await fetch(resource, { ...options, signal: controller.signal });
+      } catch (error) {
+        if (error.name === 'AbortError') throw new Error('Tempo limite de comunicacao com o ESP32.');
+        throw new Error('Falha de comunicacao com o ESP32.');
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    async function runWebAction(action) {
+      try {
+        await action();
+      } catch (error) {
+        alert(error.message || 'Falha inesperada na comunicacao.');
+      }
+    }
+
+    function readStoredCredential(key, fallback) {
+      const params = new URLSearchParams(window.location.search);
+      const queryValue = params.get(key);
+      const storageKey = `alarm_${key}`;
+
+      if (queryValue) {
+        localStorage.setItem(storageKey, queryValue);
+        return queryValue;
+      }
+
+      return localStorage.getItem(storageKey) || fallback;
+    }
+
+    function getControlCredentials() {
+      return {
+        user: readStoredCredential('user', DEFAULT_CONTROL_USER),
+        pass: readStoredCredential('pass', DEFAULT_CONTROL_PASS)
+      };
+    }
+
+    function toBasicHeader(user, pass) {
+      return 'Basic ' + btoa(user + ':' + pass);
+    }
+
+    function ensureCredentials() {
+      if (authHeader) return true;
+      const creds = getControlCredentials();
+      authHeader = toBasicHeader(creds.user, creds.pass);
+      return true;
+    }
+
+    async function apiControl(path) {
+      if (!ensureCredentials()) return;
+      const res = await fetchWithTimeout(path, { headers: { Authorization: authHeader } });
+      if (res.status === 401) {
+        authHeader = '';
+        alert('Autenticacao falhou.');
+        return;
+      }
+      if (!res.ok) {
+        alert(await res.text());
+      }
+      await updateStatus();
+    }
+
+    async function apiTestSector(sector) {
+      if (!ensureCredentials()) return;
+      const res = await fetchWithTimeout(`/api/test-sector?sector=${sector}`, {
+        headers: { Authorization: authHeader }
+      });
+
+      if (res.status === 401) {
+        authHeader = '';
+        alert('Autenticacao falhou.');
+        return;
+      }
+
+      if (!res.ok) {
+        alert(await res.text());
+        return;
+      }
+
+      const result = await res.json();
+      alert(`Setor ${result.sector} (GPIO ${result.gpio}): ${result.state}`);
+      await updateStatus();
+    }
+
+    function setPill(id, text, kind) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.classList.remove('ok', 'danger');
+      if (kind) el.classList.add(kind);
+    }
+
+    function safeTime(value, fallback) {
+      const txt = String(value || fallback || '00:00:00');
+      return txt.length >= 5 ? txt.slice(0, 5) : '00:00';
+    }
+
+    function scheduleRow(label, prefix, day, slot, item) {
+      return `
+        <tr>
+          <td>${label}</td>
+          <td>${slot + 1}</td>
+          <td><input class="chk" type="checkbox" id="${prefix}-enabled-${day}-${slot}" ${item.enabled ? 'checked' : ''}></td>
+          <td><input type="time" id="${prefix}-arm-${day}-${slot}" value="${safeTime(item.arm_time, '22:00:00')}"></td>
+          <td><input type="time" id="${prefix}-disarm-${day}-${slot}" value="${safeTime(item.disarm_time, '06:00:00')}"></td>
+        </tr>`;
+    }
+
+    function drawSchedules(cfg) {
+      const weekly = Array.isArray(cfg.weekly_schedule) ? cfg.weekly_schedule : [];
+      const monthly = Array.isArray(cfg.monthly_schedule) ? cfg.monthly_schedule : [];
+
+      const weeklyBody = document.getElementById('weekly-body');
+      const monthlyBody = document.getElementById('monthly-body');
+
+      weeklyBody.innerHTML = '';
+      monthlyBody.innerHTML = '';
+
+      for (let day = 0; day < 7; day++) {
+        const dayItem = weekly[day] || {};
+        const slots = Array.isArray(dayItem.slots) ? dayItem.slots : [dayItem];
+        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
+          const item = slots[slot] || { enabled: false, arm_time: cfg.arm_time, disarm_time: cfg.disarm_time };
+          weeklyBody.insertAdjacentHTML('beforeend', scheduleRow(WEEK_DAYS[day], 'w', day, slot, item));
+        }
+      }
+
+      for (let day = 0; day < 31; day++) {
+        const dayItem = monthly[day] || {};
+        const slots = Array.isArray(dayItem.slots) ? dayItem.slots : [dayItem];
+        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
+          const item = slots[slot] || { enabled: false, arm_time: cfg.arm_time, disarm_time: cfg.disarm_time };
+          monthlyBody.insertAdjacentHTML('beforeend', scheduleRow(String(day + 1), 'm', day, slot, item));
+        }
+      }
+    }
+
+    function collectSchedules() {
+      const weekly = [];
+      const monthly = [];
+
+      for (let day = 0; day < 7; day++) {
+        const slots = [];
+        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
+          slots.push({
+            enabled: document.getElementById(`w-enabled-${day}-${slot}`).checked,
+            arm_time: document.getElementById(`w-arm-${day}-${slot}`).value,
+            disarm_time: document.getElementById(`w-disarm-${day}-${slot}`).value
+          });
+        }
+        weekly.push({ slots });
+      }
+
+      for (let day = 0; day < 31; day++) {
+        const slots = [];
+        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
+          slots.push({
+            enabled: document.getElementById(`m-enabled-${day}-${slot}`).checked,
+            arm_time: document.getElementById(`m-arm-${day}-${slot}`).value,
+            disarm_time: document.getElementById(`m-disarm-${day}-${slot}`).value
+          });
+        }
+        monthly.push({ slots });
+      }
+
+      return { weekly, monthly };
+    }
+
+    function getQuickTimes() {
+      const arm = document.getElementById('quick_arm').value;
+      const disarm = document.getElementById('quick_disarm').value;
+
+      if (!arm || !disarm) {
+        alert('Preencha os horarios de Armar e Desarmar.');
+        return null;
+      }
+
+      return { arm, disarm };
+    }
+
+    function applyWeeklyIndexes(indexes, enabled, arm, disarm) {
+      for (const day of indexes) {
+        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
+          if (enabled && slot > 0) continue;
+          document.getElementById(`w-enabled-${day}-${slot}`).checked = enabled;
+          if (arm) document.getElementById(`w-arm-${day}-${slot}`).value = arm;
+          if (disarm) document.getElementById(`w-disarm-${day}-${slot}`).value = disarm;
+        }
+      }
+    }
+
+    function applyMonthlyAll(enabled, arm, disarm) {
+      for (let day = 0; day < 31; day++) {
+        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
+          if (enabled && slot > 0) continue;
+          document.getElementById(`m-enabled-${day}-${slot}`).checked = enabled;
+          if (arm) document.getElementById(`m-arm-${day}-${slot}`).value = arm;
+          if (disarm) document.getElementById(`m-disarm-${day}-${slot}`).value = disarm;
+        }
+      }
+    }
+
+    function updateFallbackControls() {
+      const enabled = document.getElementById('fallback_enabled').checked;
+      document.getElementById('arm_time').disabled = !enabled;
+      document.getElementById('disarm_time').disabled = !enabled;
+      document.getElementById('fallback_priority').disabled = !enabled;
+      if (!enabled) document.getElementById('fallback_priority').checked = false;
+    }
+
+    async function loadConfig() {
+      const response = await fetchWithTimeout('/api/config');
+      if (!response.ok) throw new Error('Falha ao carregar configuracoes (HTTP ' + response.status + ').');
+      const cfg = await response.json();
+      scheduleSlotsPerDay = Number(cfg.schedule_slots_per_day) || 3;
+      document.getElementById('arm_time').value = (cfg.arm_time || '22:00:00').slice(0, 5);
+      document.getElementById('disarm_time').value = (cfg.disarm_time || '06:00:00').slice(0, 5);
+      document.getElementById('fallback_enabled').checked = cfg.fallback_enabled !== false;
+      document.getElementById('fallback_priority').checked = !!cfg.fallback_priority;
+      document.getElementById('pulse_duration').value = cfg.pulse_duration || 5;
+      document.getElementById('cycle_on').value = cfg.cycle_on || 500;
+      document.getElementById('cycle_off').value = cfg.cycle_off || 500;
+      document.getElementById('timeout_s').value = cfg.timeout_s || 120;
+      updateFallbackControls();
+      drawSchedules(cfg);
+      document.getElementById('fw-version-pill').textContent = 'FW: ' + (cfg.fw_version || '--');
+      document.title = 'Alarme Setor ESP32 ' + (cfg.fw_version || '');
+    }
+
+    async function updateStatus() {
+      if (statusRequestActive) return;
+      statusRequestActive = true;
+      let d;
+      try {
+        const response = await fetchWithTimeout('/api/status', { cache: 'no-store' });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        d = await response.json();
+        lastStatusSuccessMs = Date.now();
+        setPill('connection-pill', 'ONLINE', 'ok');
+      } catch (error) {
+        setPill('connection-pill', 'SEM RESPOSTA', 'danger');
+        return;
+      } finally {
+        statusRequestActive = false;
+      }
+      setPill('time-pill', d.current_time || '--:--:--');
+      setPill('armed-pill', d.alarm_armed ? 'ARMADO' : 'DESARMADO', d.alarm_armed ? 'ok' : '');
+      setPill('alarm-pill', d.alarm_triggered ? 'ATIVO' : 'NORMAL', d.alarm_triggered ? 'danger' : '');
+      const scheduleLabel = (d.schedule_source || 'none')
+        + (d.active_schedule_day >= 0 ? ` D${d.active_schedule_day}` : '')
+        + (d.active_schedule_slot > 0 ? ` I${d.active_schedule_slot}` : '');
+      setPill('source-pill', scheduleLabel);
+      setPill('active-arm-pill', safeTime(d.active_arm_time, '--:--:--'));
+      setPill('active-disarm-pill', safeTime(d.active_disarm_time, '--:--:--'));
+      setPill('expected-pill', d.schedule_expected_armed ? 'ARMADO' : 'DESARMADO', d.schedule_expected_armed ? 'ok' : '');
+      const checkText = d.schedule_state_matching ? 'LOGICA OK' : 'DIVERGENCIA';
+      setPill('schedule-check-pill', checkText, d.schedule_state_matching ? 'ok' : 'danger');
+
+      document.getElementById('sector-1').classList.toggle('violated', !!d.sector1_violated && !!d.alarm_triggered);
+      document.getElementById('sector-2').classList.toggle('violated', !!d.sector2_violated && !!d.alarm_triggered);
+      document.getElementById('sector-3').classList.toggle('violated', !!d.sector3_violated && !!d.alarm_triggered);
+      document.getElementById('sector-4').classList.toggle('violated', !!d.sector4_violated && !!d.alarm_triggered);
+      document.getElementById('sector-5').classList.toggle('violated', !!d.sector5_violated && !!d.alarm_triggered);
+      document.getElementById('sector-6').classList.toggle('violated', !!d.sector6_violated && !!d.alarm_triggered);
+
+      // Painel de teste de setores (leitura crua, independente do alarme)
+      const rawStates = [
+        !!d.reed1_active, !!d.reed2_active, !!d.reed3_active,
+        !!d.reed4_active, !!d.reed5_active, !!d.reed6_active
+      ];
+      rawStates.forEach((open, i) => {
+        const card = document.getElementById('sc-' + (i + 1));
+        const st   = document.getElementById('sc-st-' + (i + 1));
+        card.classList.toggle('open', open);
+        st.textContent = open ? 'ABERTO' : 'FECHADO';
+      });
+
+      // Indicador do rele de pulso
+      const pulseOn = !!d.pulse_relay;
+      const dot = document.getElementById('pulse-dot');
+      const lbl = document.getElementById('pulse-relay-label');
+      dot.classList.toggle('on', pulseOn);
+      lbl.textContent = pulseOn ? 'ATIVO' : 'OFF';
+    }
+
+    document.getElementById('test-pulse-btn').addEventListener('click', () => runWebAction(() => apiControl('/api/pulse')));
+    document.getElementById('ack-btn').addEventListener('click', () => runWebAction(() => apiControl('/api/ack')));
+    document.getElementById('pulse-btn').addEventListener('click', () => runWebAction(() => apiControl('/api/pulse')));
+    document.getElementById('alarm-test-btn').addEventListener('click', () => runWebAction(() => apiControl('/api/alarm-test')));
+    document.getElementById('schedule-diagnostic-btn').addEventListener('click', () => { window.location.href = '/diag'; });
+    document.getElementById('connection-diagnostic-btn').addEventListener('click', () => { window.location.href = '/diag'; });
+    document.getElementById('fallback_enabled').addEventListener('change', updateFallbackControls);
+    document.querySelectorAll('.sensor-test-btn').forEach((btn) => {
+      btn.addEventListener('click', () => runWebAction(() => apiTestSector(btn.dataset.sector)));
+    });
+    document.getElementById('save-schedule-btn').addEventListener('click', () => runWebAction(async () => {
+      if (!ensureCredentials()) return;
+
+      const payload = collectSchedules();
+      const res = await fetchWithTimeout('/api/schedule', {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
+
+      if (res.status === 401) {
+        authHeader = '';
+        alert('Autenticacao falhou.');
+        return;
+      }
+
+      if (!res.ok) {
+        alert(await res.text());
+        return;
+      }
+
+      alert('Agendamento salvo.');
+      await loadConfig();
+      await updateStatus();
+    }));
+
+    document.getElementById('apply-week-all-btn').addEventListener('click', () => {
+      const times = getQuickTimes();
+      if (!times) return;
+      applyWeeklyIndexes([0, 1, 2, 3, 4, 5, 6], true, times.arm, times.disarm);
+    });
+
+    document.getElementById('apply-workdays-btn').addEventListener('click', () => {
+      const times = getQuickTimes();
+      if (!times) return;
+      applyWeeklyIndexes([1, 2, 3, 4, 5], true, times.arm, times.disarm);
+    });
+
+    document.getElementById('apply-weekend-btn').addEventListener('click', () => {
+      const times = getQuickTimes();
+      if (!times) return;
+      applyWeeklyIndexes([0, 6], true, times.arm, times.disarm);
+    });
+
+    document.getElementById('clear-week-btn').addEventListener('click', () => {
+      applyWeeklyIndexes([0, 1, 2, 3, 4, 5, 6], false);
+    });
+
+    document.getElementById('apply-month-all-btn').addEventListener('click', () => {
+      const times = getQuickTimes();
+      if (!times) return;
+      applyMonthlyAll(true, times.arm, times.disarm);
+    });
+
+    document.getElementById('clear-month-btn').addEventListener('click', () => {
+      applyMonthlyAll(false);
+    });
+
+    document.getElementById('cfg-form').addEventListener('submit', (evt) => runWebAction(async () => {
+      evt.preventDefault();
+      if (!ensureCredentials()) return;
+
+      const form = evt.currentTarget;
+      const body = new URLSearchParams(new FormData(form));
+      const res = await fetchWithTimeout('/api/config/update', {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/x-www-form-urlencoded'
+        },
+        body
+      });
+
+      if (res.status === 401) {
+        authHeader = '';
+        alert('Autenticacao falhou.');
+        return;
+      }
+
+      if (!res.ok) {
+        alert(await res.text());
+        return;
+      }
+
+      alert('Configuracoes salvas.');
+      await loadConfig();
+      await updateStatus();
+    }));
+
+    runWebAction(loadConfig);
+    updateStatus();
+    setInterval(() => {
+      if (!document.hidden) updateStatus();
+      if (lastStatusSuccessMs && Date.now() - lastStatusSuccessMs > 10000) {
+        setPill('connection-pill', 'SEM RESPOSTA', 'danger');
+      }
+    }, 2500);
+  </script>
+</body>
+</html>

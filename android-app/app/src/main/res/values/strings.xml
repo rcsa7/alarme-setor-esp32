@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Alarme Setor</string>
+    <string name="connection_title">Conexao com ESP32</string>
+    <string name="save">Salvar</string>
+    <string name="cancel">Cancelar</string>
+    <string name="exit_app">Sair</string>
+    <string name="host_required">Informe o IP ou URL do ESP32</string>
+    <string name="loading">Carregando painel...</string>
+</resources>

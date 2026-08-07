@@ -1,0 +1,13 @@
+.pio/
+.vscode/
+.idea/
+*.iml
+**/.gradle/
+**/build/
+**/local.properties
+**/keystore.properties
+*.jks
+*.keystore
+.tools/*.log
+.tools/*.zip
+.tools/gradle-*/

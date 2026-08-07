@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Diagnostico ESP32</title>
+  <style>
+    :root {
+      --bg: #edf5ff;
+      --card: #ffffff;
+      --ink: #1f2937;
+      --muted: #5b6472;
+      --line: #d3ddeb;
+      --brand: #00539a;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      padding: 16px;
+      font-family: "Segoe UI", Tahoma, sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(900px 540px at 120% -10%, #d4ebff, transparent 60%),
+        linear-gradient(180deg, #edf5ff, #f7fbff);
+    }
+
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      display: grid;
+      gap: 12px;
+    }
+
+    .card {
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--card);
+      padding: 12px;
+      box-shadow: 0 8px 24px rgba(0, 32, 72, 0.08);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.2rem;
+    }
+
+    .fw-pill {
+      margin-top: 8px;
+      display: inline-block;
+      border: 1px solid #c5d7f3;
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 0.8rem;
+      font-weight: 700;
+      color: #27446d;
+      background: #eef4ff;
+    }
+
+    .muted {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin-top: 4px;
+    }
+
+    .pill-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 5px 10px;
+      background: #eef4ff;
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: #2f4663;
+    }
+
+    pre {
+      margin: 0;
+      border-radius: 10px;
+      border: 1px solid #10233e;
+      background: #081322;
+      color: #d8e5ff;
+      padding: 10px;
+      overflow: auto;
+      max-height: 420px;
+    }
+
+    a {
+      color: var(--brand);
+      text-decoration: none;
+      font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <section class="card">
+      <h1>Diagnostico Alarme ESP32</h1>
+      <div class="muted">Dados em tempo real da controladora</div>
+      <div id="fw-pill" class="fw-pill">FW: --</div>
+    </section>
+
+    <section class="card"><div id="pills" class="pill-row"></div></section>
+
+    <section class="card">
+      <h2>Resumo JSON</h2>
+      <pre id="diag">Carregando...</pre>
+    </section>
+
+    <section class="card">
+      <h2>Eventos Recentes</h2>
+      <pre id="events">Carregando...</pre>
+      <p><a href="/api/events/history" target="_blank">Historico persistente atual</a></p>
+      <p><a href="/api/events/archive" target="_blank">Historico persistente anterior</a></p>
+    </section>
+
+    <section class="card"><a href="/">Voltar para painel</a></section>
+  </main>
+
+  <script>
+    function pretty(obj) { return JSON.stringify(obj, null, 2); }
+
+    function pills(data) {
+      const list = [
+        'FW: ' + data.fw_version,
+        'Uptime(ms): ' + data.uptime_ms,
+        'Heap livre: ' + data.free_heap,
+        'RSSI: ' + data.wifi_rssi,
+        'IP: ' + data.ip,
+        'Reset: ' + data.reset_reason,
+        data.schedule_expected_armed ? 'ESPERADO: ARMADO' : 'ESPERADO: DESARMADO',
+        data.schedule_state_matching ? 'AGENDA: OK' : 'AGENDA: DIVERGENCIA',
+        data.alarm_armed ? 'ARMADO' : 'DESARMADO',
+        data.alarm_triggered ? 'ALARME ATIVO' : 'ALARME NORMAL'
+      ];
+
+      const root = document.getElementById('pills');
+      root.innerHTML = '';
+      list.forEach((txt) => {
+        const span = document.createElement('span');
+        span.className = 'pill';
+        span.textContent = txt;
+        root.appendChild(span);
+      });
+    }
+
+    const REQUEST_TIMEOUT_MS = 6000;
+    let refreshActive = false;
+
+    async function fetchJsonWithTimeout(resource) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      try {
+        const response = await fetch(resource, { signal: controller.signal, cache: 'no-store' });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return await response.json();
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    async function refresh() {
+      if (refreshActive) return;
+      refreshActive = true;
+      try {
+        const [d, e] = await Promise.all([
+          fetchJsonWithTimeout('/api/diag'),
+          fetchJsonWithTimeout('/api/events')
+        ]);
+        pills(d);
+        document.getElementById('fw-pill').textContent = 'FW: ' + (d.fw_version || '--');
+        document.getElementById('diag').textContent = pretty(d);
+        document.getElementById('events').textContent = pretty(e.events || []);
+        document.title = 'Diagnostico ' + (d.fw_version || '');
+      } catch (error) {
+        document.getElementById('events').textContent = error.name === 'AbortError'
+          ? 'Tempo limite de comunicacao com o ESP32.'
+          : 'Falha ao carregar diagnostico: ' + error.message;
+      } finally {
+        refreshActive = false;
+      }
+    }
+
+    refresh();
+    setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+  </script>
+</body>
+</html>
