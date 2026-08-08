@@ -117,8 +117,6 @@
     <section class="card">
       <h2>Eventos Recentes</h2>
       <pre id="events">Carregando...</pre>
-      <p><a href="/api/events/history" target="_blank">Historico persistente atual</a></p>
-      <p><a href="/api/events/archive" target="_blank">Historico persistente anterior</a></p>
     </section>
 
     <section class="card"><a href="/">Voltar para painel</a></section>
@@ -135,8 +133,6 @@
         'RSSI: ' + data.wifi_rssi,
         'IP: ' + data.ip,
         'Reset: ' + data.reset_reason,
-        data.schedule_expected_armed ? 'ESPERADO: ARMADO' : 'ESPERADO: DESARMADO',
-        data.schedule_state_matching ? 'AGENDA: OK' : 'AGENDA: DIVERGENCIA',
         data.alarm_armed ? 'ARMADO' : 'DESARMADO',
         data.alarm_triggered ? 'ALARME ATIVO' : 'ALARME NORMAL'
       ];
@@ -151,41 +147,14 @@
       });
     }
 
-    const REQUEST_TIMEOUT_MS = 6000;
-    let refreshActive = false;
-
-    async function fetchJsonWithTimeout(resource) {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-      try {
-        const response = await fetch(resource, { signal: controller.signal, cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        return await response.json();
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    }
-
     async function refresh() {
-      if (refreshActive) return;
-      refreshActive = true;
-      try {
-        const [d, e] = await Promise.all([
-          fetchJsonWithTimeout('/api/diag'),
-          fetchJsonWithTimeout('/api/events')
-        ]);
-        pills(d);
-        document.getElementById('fw-pill').textContent = 'FW: ' + (d.fw_version || '--');
-        document.getElementById('diag').textContent = pretty(d);
-        document.getElementById('events').textContent = pretty(e.events || []);
-        document.title = 'Diagnostico ' + (d.fw_version || '');
-      } catch (error) {
-        document.getElementById('events').textContent = error.name === 'AbortError'
-          ? 'Tempo limite de comunicacao com o ESP32.'
-          : 'Falha ao carregar diagnostico: ' + error.message;
-      } finally {
-        refreshActive = false;
-      }
+      const d = await fetch('/api/diag').then(r => r.json());
+      const e = await fetch('/api/events').then(r => r.json());
+      pills(d);
+      document.getElementById('fw-pill').textContent = 'FW: ' + (d.fw_version || '--');
+      document.getElementById('diag').textContent = pretty(d);
+      document.getElementById('events').textContent = pretty(e.events || []);
+      document.title = 'Diagnostico ' + (d.fw_version || '');
     }
 
     refresh();

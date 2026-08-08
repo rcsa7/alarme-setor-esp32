@@ -93,16 +93,6 @@
       text-align: center;
     }
 
-    button.tile {
-      width: 100%;
-      color: inherit;
-      font: inherit;
-      cursor: pointer;
-    }
-
-    button.tile:hover { border-color: var(--brand); }
-    button.tile:focus-visible { outline: 3px solid #8bc3f7; outline-offset: 2px; }
-
     .pill {
       display: inline-block;
       margin-top: 6px;
@@ -189,19 +179,6 @@
       box-shadow: 0 0 0 2px rgba(15, 98, 254, 0.2);
     }
 
-    .priority-toggle {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .priority-toggle input {
-      width: 18px;
-      height: 18px;
-      padding: 0;
-      flex: 0 0 18px;
-    }
-
     .btn {
       border: 0;
       border-radius: 10px;
@@ -265,6 +242,7 @@
       padding: 8px;
       text-align: left;
       white-space: nowrap;
+      vertical-align: top;
     }
 
     th {
@@ -275,6 +253,49 @@
     .chk {
       width: 18px;
       height: 18px;
+    }
+
+    .window-list {
+      display: grid;
+      gap: 8px;
+      min-width: 420px;
+    }
+
+    .window-item {
+      display: grid;
+      grid-template-columns: 40px 72px 1fr 1fr;
+      gap: 8px;
+      align-items: center;
+      padding: 6px;
+      border: 1px solid #d8e3f2;
+      border-radius: 8px;
+      background: #f8fbff;
+    }
+
+    .window-item b {
+      font-size: 0.82rem;
+      color: #1f3b66;
+    }
+
+    .window-item span {
+      display: block;
+      font-size: 0.72rem;
+      color: var(--muted);
+      font-weight: 700;
+      justify-self: start;
+    }
+
+    .window-item > div {
+      display: grid;
+      gap: 3px;
+    }
+
+    .window-item input[type="time"] {
+      padding: 5px;
+      font-size: 0.67rem;
+      width: 84px;
+      min-width: 84px;
+      max-width: 84px;
     }
 
     details {
@@ -394,12 +415,6 @@
         <div class="tile">Desarmar Ativo<div id="active-disarm-pill" class="pill">--:--</div></div>
       </div>
 
-      <div class="status-grid">
-        <div class="tile">Estado Esperado<div id="expected-pill" class="pill">--</div></div>
-        <button id="schedule-diagnostic-btn" class="tile" type="button" title="Abrir diagnostico da agenda">Verificacao Agenda &#128269;<div id="schedule-check-pill" class="pill">--</div></button>
-        <button id="connection-diagnostic-btn" class="tile" type="button" title="Abrir diagnostico da conexao">Conexao ESP32 &#128269;<div id="connection-pill" class="pill">AGUARDANDO</div></button>
-      </div>
-
       <div class="panel">
         <h2>Setores</h2>
         <div class="sector-row">
@@ -432,18 +447,13 @@
 
       <div class="panel">
         <h2>Configuracao Base (Fallback)</h2>
-        <div class="tiny">Pode ser desligada. Quando habilitada, e usada se nao houver regra ativa de semana/mes.</div>
+        <div class="tiny">Usada quando nao houver regra ativa de semana/mes para a data atual.</div>
         <form id="cfg-form" action="/api/config/update" method="POST">
-          <label class="priority-toggle"><input type="checkbox" id="fallback_enabled" name="fallback_enabled" value="1" /> Habilitar configuracao base</label>
-
           <label for="arm_time">Hora de Armar</label>
           <input type="time" id="arm_time" name="arm_time" required />
 
           <label for="disarm_time">Hora de Desarmar</label>
           <input type="time" id="disarm_time" name="disarm_time" required />
-
-          <label class="priority-toggle"><input type="checkbox" id="fallback_priority" name="fallback_priority" value="1" /> Priorizar configuracao base</label>
-          <div class="tiny">Quando ligada, a base vence sem apagar ou alterar as regras semanais e mensais.</div>
 
           <label for="pulse_duration">Duracao Pulso/Teste (segundos)</label>
           <input type="number" id="pulse_duration" name="pulse_duration" min="1" max="60" required />
@@ -470,10 +480,7 @@
                 <thead>
                   <tr>
                     <th>Dia</th>
-                    <th>Intervalo</th>
-                    <th>Ativo</th>
-                    <th>Armar</th>
-                    <th>Desarmar</th>
+                    <th>Janelas (ate 3 por dia)</th>
                   </tr>
                 </thead>
                 <tbody id="weekly-body"></tbody>
@@ -491,17 +498,14 @@
               <thead>
                 <tr>
                   <th>Dia</th>
-                  <th>Intervalo</th>
-                  <th>Ativo</th>
-                  <th>Armar</th>
-                  <th>Desarmar</th>
+                  <th>Janelas (ate 3 por dia)</th>
                 </tr>
               </thead>
               <tbody id="monthly-body"></tbody>
             </table>
           </div>
         </details>
-        <div class="tiny">A fonte do dia usa todos os intervalos ativos. Ordem: mensal, semanal e base habilitada.</div>
+        <div class="tiny">Regra mensal tem prioridade sobre semanal no mesmo dia.</div>
         <button id="save-schedule-btn" class="btn btn-save" type="button">Salvar Agendamento Semana e Mes</button>
       </div>
 
@@ -548,33 +552,9 @@
   <script>
     const DEFAULT_CONTROL_USER = 'admin';
     const DEFAULT_CONTROL_PASS = 'admin';
+    const MAX_WINDOWS_PER_DAY = 3;
     let authHeader = '';
-    let scheduleSlotsPerDay = 3;
-    let lastStatusSuccessMs = 0;
-    let statusRequestActive = false;
-    const REQUEST_TIMEOUT_MS = 6000;
     const WEEK_DAYS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sab'];
-
-    async function fetchWithTimeout(resource, options = {}) {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-      try {
-        return await fetch(resource, { ...options, signal: controller.signal });
-      } catch (error) {
-        if (error.name === 'AbortError') throw new Error('Tempo limite de comunicacao com o ESP32.');
-        throw new Error('Falha de comunicacao com o ESP32.');
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    }
-
-    async function runWebAction(action) {
-      try {
-        await action();
-      } catch (error) {
-        alert(error.message || 'Falha inesperada na comunicacao.');
-      }
-    }
 
     function readStoredCredential(key, fallback) {
       const params = new URLSearchParams(window.location.search);
@@ -609,7 +589,7 @@
 
     async function apiControl(path) {
       if (!ensureCredentials()) return;
-      const res = await fetchWithTimeout(path, { headers: { Authorization: authHeader } });
+      const res = await fetch(path, { headers: { Authorization: authHeader } });
       if (res.status === 401) {
         authHeader = '';
         alert('Autenticacao falhou.');
@@ -623,7 +603,7 @@
 
     async function apiTestSector(sector) {
       if (!ensureCredentials()) return;
-      const res = await fetchWithTimeout(`/api/test-sector?sector=${sector}`, {
+      const res = await fetch(`/api/test-sector?sector=${sector}`, {
         headers: { Authorization: authHeader }
       });
 
@@ -655,14 +635,55 @@
       return txt.length >= 5 ? txt.slice(0, 5) : '00:00';
     }
 
-    function scheduleRow(label, prefix, day, slot, item) {
+    function normalizeWindowItem(item, fallbackArm, fallbackDisarm) {
+      return {
+        enabled: !!(item && item.enabled),
+        arm_time: safeTime(item && item.arm_time, fallbackArm),
+        disarm_time: safeTime(item && item.disarm_time, fallbackDisarm)
+      };
+    }
+
+    function normalizeDaySchedule(item, fallbackArm, fallbackDisarm) {
+      const out = [];
+      const windows = item && Array.isArray(item.windows) ? item.windows : null;
+
+      if (windows) {
+        for (let slot = 0; slot < MAX_WINDOWS_PER_DAY; slot++) {
+          out.push(normalizeWindowItem(windows[slot], fallbackArm, fallbackDisarm));
+        }
+      } else {
+        out.push(normalizeWindowItem(item, fallbackArm, fallbackDisarm));
+        for (let slot = 1; slot < MAX_WINDOWS_PER_DAY; slot++) {
+          out.push(normalizeWindowItem(null, fallbackArm, fallbackDisarm));
+        }
+      }
+
+      return out;
+    }
+
+    function scheduleWindowInputs(prefix, dayIdx, slotIdx, item) {
+      return `
+        <div class="window-item">
+          <b>J${slotIdx + 1}</b>
+          <label><input class="chk" type="checkbox" id="${prefix}-enabled-${dayIdx}-${slotIdx}" ${item.enabled ? 'checked' : ''}> Ativo</label>
+          <div>
+            <span>Armar</span>
+            <input type="time" id="${prefix}-arm-${dayIdx}-${slotIdx}" value="${safeTime(item.arm_time, '22:00:00')}">
+          </div>
+          <div>
+            <span>Desarmar</span>
+            <input type="time" id="${prefix}-disarm-${dayIdx}-${slotIdx}" value="${safeTime(item.disarm_time, '06:00:00')}">
+          </div>
+        </div>`;
+    }
+
+    function scheduleRow(label, prefix, idx, item, cfg) {
+      const windows = normalizeDaySchedule(item, cfg.arm_time || '22:00:00', cfg.disarm_time || '06:00:00');
+      const slotsHtml = windows.map((windowItem, slotIdx) => scheduleWindowInputs(prefix, idx, slotIdx, windowItem)).join('');
       return `
         <tr>
           <td>${label}</td>
-          <td>${slot + 1}</td>
-          <td><input class="chk" type="checkbox" id="${prefix}-enabled-${day}-${slot}" ${item.enabled ? 'checked' : ''}></td>
-          <td><input type="time" id="${prefix}-arm-${day}-${slot}" value="${safeTime(item.arm_time, '22:00:00')}"></td>
-          <td><input type="time" id="${prefix}-disarm-${day}-${slot}" value="${safeTime(item.disarm_time, '06:00:00')}"></td>
+          <td><div class="window-list">${slotsHtml}</div></td>
         </tr>`;
     }
 
@@ -676,22 +697,14 @@
       weeklyBody.innerHTML = '';
       monthlyBody.innerHTML = '';
 
-      for (let day = 0; day < 7; day++) {
-        const dayItem = weekly[day] || {};
-        const slots = Array.isArray(dayItem.slots) ? dayItem.slots : [dayItem];
-        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
-          const item = slots[slot] || { enabled: false, arm_time: cfg.arm_time, disarm_time: cfg.disarm_time };
-          weeklyBody.insertAdjacentHTML('beforeend', scheduleRow(WEEK_DAYS[day], 'w', day, slot, item));
-        }
+      for (let i = 0; i < 7; i++) {
+        const item = weekly[i] || { windows: [] };
+        weeklyBody.insertAdjacentHTML('beforeend', scheduleRow(WEEK_DAYS[i], 'w', i, item, cfg));
       }
 
-      for (let day = 0; day < 31; day++) {
-        const dayItem = monthly[day] || {};
-        const slots = Array.isArray(dayItem.slots) ? dayItem.slots : [dayItem];
-        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
-          const item = slots[slot] || { enabled: false, arm_time: cfg.arm_time, disarm_time: cfg.disarm_time };
-          monthlyBody.insertAdjacentHTML('beforeend', scheduleRow(String(day + 1), 'm', day, slot, item));
-        }
+      for (let i = 0; i < 31; i++) {
+        const item = monthly[i] || { windows: [] };
+        monthlyBody.insertAdjacentHTML('beforeend', scheduleRow(String(i + 1), 'm', i, item, cfg));
       }
     }
 
@@ -699,28 +712,36 @@
       const weekly = [];
       const monthly = [];
 
-      for (let day = 0; day < 7; day++) {
-        const slots = [];
-        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
-          slots.push({
-            enabled: document.getElementById(`w-enabled-${day}-${slot}`).checked,
-            arm_time: document.getElementById(`w-arm-${day}-${slot}`).value,
-            disarm_time: document.getElementById(`w-disarm-${day}-${slot}`).value
+      for (let i = 0; i < 7; i++) {
+        const windows = [];
+        for (let slot = 0; slot < MAX_WINDOWS_PER_DAY; slot++) {
+          windows.push({
+            enabled: document.getElementById(`w-enabled-${i}-${slot}`).checked,
+            arm_time: document.getElementById(`w-arm-${i}-${slot}`).value,
+            disarm_time: document.getElementById(`w-disarm-${i}-${slot}`).value
           });
         }
-        weekly.push({ slots });
+
+        weekly.push({
+          day_index: i,
+          windows
+        });
       }
 
-      for (let day = 0; day < 31; day++) {
-        const slots = [];
-        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
-          slots.push({
-            enabled: document.getElementById(`m-enabled-${day}-${slot}`).checked,
-            arm_time: document.getElementById(`m-arm-${day}-${slot}`).value,
-            disarm_time: document.getElementById(`m-disarm-${day}-${slot}`).value
+      for (let i = 0; i < 31; i++) {
+        const windows = [];
+        for (let slot = 0; slot < MAX_WINDOWS_PER_DAY; slot++) {
+          windows.push({
+            enabled: document.getElementById(`m-enabled-${i}-${slot}`).checked,
+            arm_time: document.getElementById(`m-arm-${i}-${slot}`).value,
+            disarm_time: document.getElementById(`m-disarm-${i}-${slot}`).value
           });
         }
-        monthly.push({ slots });
+
+        monthly.push({
+          day: i + 1,
+          windows
+        });
       }
 
       return { weekly, monthly };
@@ -739,82 +760,54 @@
     }
 
     function applyWeeklyIndexes(indexes, enabled, arm, disarm) {
-      for (const day of indexes) {
-        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
-          if (enabled && slot > 0) continue;
-          document.getElementById(`w-enabled-${day}-${slot}`).checked = enabled;
-          if (arm) document.getElementById(`w-arm-${day}-${slot}`).value = arm;
-          if (disarm) document.getElementById(`w-disarm-${day}-${slot}`).value = disarm;
+      for (const i of indexes) {
+        document.getElementById(`w-enabled-${i}-0`).checked = enabled;
+        if (arm) document.getElementById(`w-arm-${i}-0`).value = arm;
+        if (disarm) document.getElementById(`w-disarm-${i}-0`).value = disarm;
+
+        if (!enabled) {
+          for (let slot = 1; slot < MAX_WINDOWS_PER_DAY; slot++) {
+            document.getElementById(`w-enabled-${i}-${slot}`).checked = false;
+          }
         }
       }
     }
 
     function applyMonthlyAll(enabled, arm, disarm) {
-      for (let day = 0; day < 31; day++) {
-        for (let slot = 0; slot < scheduleSlotsPerDay; slot++) {
-          if (enabled && slot > 0) continue;
-          document.getElementById(`m-enabled-${day}-${slot}`).checked = enabled;
-          if (arm) document.getElementById(`m-arm-${day}-${slot}`).value = arm;
-          if (disarm) document.getElementById(`m-disarm-${day}-${slot}`).value = disarm;
+      for (let i = 0; i < 31; i++) {
+        document.getElementById(`m-enabled-${i}-0`).checked = enabled;
+        if (arm) document.getElementById(`m-arm-${i}-0`).value = arm;
+        if (disarm) document.getElementById(`m-disarm-${i}-0`).value = disarm;
+
+        if (!enabled) {
+          for (let slot = 1; slot < MAX_WINDOWS_PER_DAY; slot++) {
+            document.getElementById(`m-enabled-${i}-${slot}`).checked = false;
+          }
         }
       }
     }
 
-    function updateFallbackControls() {
-      const enabled = document.getElementById('fallback_enabled').checked;
-      document.getElementById('arm_time').disabled = !enabled;
-      document.getElementById('disarm_time').disabled = !enabled;
-      document.getElementById('fallback_priority').disabled = !enabled;
-      if (!enabled) document.getElementById('fallback_priority').checked = false;
-    }
-
     async function loadConfig() {
-      const response = await fetchWithTimeout('/api/config');
-      if (!response.ok) throw new Error('Falha ao carregar configuracoes (HTTP ' + response.status + ').');
-      const cfg = await response.json();
-      scheduleSlotsPerDay = Number(cfg.schedule_slots_per_day) || 3;
+      const cfg = await fetch('/api/config').then(r => r.json());
       document.getElementById('arm_time').value = (cfg.arm_time || '22:00:00').slice(0, 5);
       document.getElementById('disarm_time').value = (cfg.disarm_time || '06:00:00').slice(0, 5);
-      document.getElementById('fallback_enabled').checked = cfg.fallback_enabled !== false;
-      document.getElementById('fallback_priority').checked = !!cfg.fallback_priority;
       document.getElementById('pulse_duration').value = cfg.pulse_duration || 5;
       document.getElementById('cycle_on').value = cfg.cycle_on || 500;
       document.getElementById('cycle_off').value = cfg.cycle_off || 500;
       document.getElementById('timeout_s').value = cfg.timeout_s || 120;
-      updateFallbackControls();
       drawSchedules(cfg);
       document.getElementById('fw-version-pill').textContent = 'FW: ' + (cfg.fw_version || '--');
       document.title = 'Alarme Setor ESP32 ' + (cfg.fw_version || '');
     }
 
     async function updateStatus() {
-      if (statusRequestActive) return;
-      statusRequestActive = true;
-      let d;
-      try {
-        const response = await fetchWithTimeout('/api/status', { cache: 'no-store' });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        d = await response.json();
-        lastStatusSuccessMs = Date.now();
-        setPill('connection-pill', 'ONLINE', 'ok');
-      } catch (error) {
-        setPill('connection-pill', 'SEM RESPOSTA', 'danger');
-        return;
-      } finally {
-        statusRequestActive = false;
-      }
+      const d = await fetch('/api/status').then(r => r.json());
       setPill('time-pill', d.current_time || '--:--:--');
       setPill('armed-pill', d.alarm_armed ? 'ARMADO' : 'DESARMADO', d.alarm_armed ? 'ok' : '');
       setPill('alarm-pill', d.alarm_triggered ? 'ATIVO' : 'NORMAL', d.alarm_triggered ? 'danger' : '');
-      const scheduleLabel = (d.schedule_source || 'none')
-        + (d.active_schedule_day >= 0 ? ` D${d.active_schedule_day}` : '')
-        + (d.active_schedule_slot > 0 ? ` I${d.active_schedule_slot}` : '');
-      setPill('source-pill', scheduleLabel);
+      setPill('source-pill', d.schedule_source || 'fallback');
       setPill('active-arm-pill', safeTime(d.active_arm_time, '--:--:--'));
       setPill('active-disarm-pill', safeTime(d.active_disarm_time, '--:--:--'));
-      setPill('expected-pill', d.schedule_expected_armed ? 'ARMADO' : 'DESARMADO', d.schedule_expected_armed ? 'ok' : '');
-      const checkText = d.schedule_state_matching ? 'LOGICA OK' : 'DIVERGENCIA';
-      setPill('schedule-check-pill', checkText, d.schedule_state_matching ? 'ok' : 'danger');
 
       document.getElementById('sector-1').classList.toggle('violated', !!d.sector1_violated && !!d.alarm_triggered);
       document.getElementById('sector-2').classList.toggle('violated', !!d.sector2_violated && !!d.alarm_triggered);
@@ -843,21 +836,18 @@
       lbl.textContent = pulseOn ? 'ATIVO' : 'OFF';
     }
 
-    document.getElementById('test-pulse-btn').addEventListener('click', () => runWebAction(() => apiControl('/api/pulse')));
-    document.getElementById('ack-btn').addEventListener('click', () => runWebAction(() => apiControl('/api/ack')));
-    document.getElementById('pulse-btn').addEventListener('click', () => runWebAction(() => apiControl('/api/pulse')));
-    document.getElementById('alarm-test-btn').addEventListener('click', () => runWebAction(() => apiControl('/api/alarm-test')));
-    document.getElementById('schedule-diagnostic-btn').addEventListener('click', () => { window.location.href = '/diag'; });
-    document.getElementById('connection-diagnostic-btn').addEventListener('click', () => { window.location.href = '/diag'; });
-    document.getElementById('fallback_enabled').addEventListener('change', updateFallbackControls);
+    document.getElementById('test-pulse-btn').addEventListener('click', () => apiControl('/api/pulse'));
+    document.getElementById('ack-btn').addEventListener('click', () => apiControl('/api/ack'));
+    document.getElementById('pulse-btn').addEventListener('click', () => apiControl('/api/pulse'));
+    document.getElementById('alarm-test-btn').addEventListener('click', () => apiControl('/api/alarm-test'));
     document.querySelectorAll('.sensor-test-btn').forEach((btn) => {
-      btn.addEventListener('click', () => runWebAction(() => apiTestSector(btn.dataset.sector)));
+      btn.addEventListener('click', () => apiTestSector(btn.dataset.sector));
     });
-    document.getElementById('save-schedule-btn').addEventListener('click', () => runWebAction(async () => {
+    document.getElementById('save-schedule-btn').addEventListener('click', async () => {
       if (!ensureCredentials()) return;
 
       const payload = collectSchedules();
-      const res = await fetchWithTimeout('/api/schedule', {
+      const res = await fetch('/api/schedule', {
         method: 'POST',
         headers: {
           Authorization: authHeader,
@@ -880,7 +870,7 @@
       alert('Agendamento salvo.');
       await loadConfig();
       await updateStatus();
-    }));
+    });
 
     document.getElementById('apply-week-all-btn').addEventListener('click', () => {
       const times = getQuickTimes();
@@ -902,6 +892,11 @@
 
     document.getElementById('clear-week-btn').addEventListener('click', () => {
       applyWeeklyIndexes([0, 1, 2, 3, 4, 5, 6], false);
+      for (let i = 0; i < 7; i++) {
+        for (let slot = 1; slot < MAX_WINDOWS_PER_DAY; slot++) {
+          document.getElementById(`w-enabled-${i}-${slot}`).checked = false;
+        }
+      }
     });
 
     document.getElementById('apply-month-all-btn').addEventListener('click', () => {
@@ -912,15 +907,20 @@
 
     document.getElementById('clear-month-btn').addEventListener('click', () => {
       applyMonthlyAll(false);
+      for (let i = 0; i < 31; i++) {
+        for (let slot = 1; slot < MAX_WINDOWS_PER_DAY; slot++) {
+          document.getElementById(`m-enabled-${i}-${slot}`).checked = false;
+        }
+      }
     });
 
-    document.getElementById('cfg-form').addEventListener('submit', (evt) => runWebAction(async () => {
+    document.getElementById('cfg-form').addEventListener('submit', async (evt) => {
       evt.preventDefault();
       if (!ensureCredentials()) return;
 
       const form = evt.currentTarget;
       const body = new URLSearchParams(new FormData(form));
-      const res = await fetchWithTimeout('/api/config/update', {
+      const res = await fetch('/api/config/update', {
         method: 'POST',
         headers: {
           Authorization: authHeader,
@@ -943,16 +943,11 @@
       alert('Configuracoes salvas.');
       await loadConfig();
       await updateStatus();
-    }));
+    });
 
-    runWebAction(loadConfig);
+    loadConfig();
     updateStatus();
-    setInterval(() => {
-      if (!document.hidden) updateStatus();
-      if (lastStatusSuccessMs && Date.now() - lastStatusSuccessMs > 10000) {
-        setPill('connection-pill', 'SEM RESPOSTA', 'danger');
-      }
-    }, 2500);
+    setInterval(() => { if (!document.hidden) updateStatus(); }, 2500);
   </script>
 </body>
 </html>

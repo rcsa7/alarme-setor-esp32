@@ -2,10 +2,6 @@
 
 Migracao do projeto original `Alarme_Setor_ESP32_v1.5.ino` para estrutura PlatformIO.
 
-## Manual de agendamento
-
-Consulte o [manual de agendamento](MANUAL_AGENDAMENTO.md) para entender a configuracao base, as regras semanal e mensal, a ordem de prioridade e o comportamento na virada da meia-noite.
-
 ## Requisitos
 
 - VS Code

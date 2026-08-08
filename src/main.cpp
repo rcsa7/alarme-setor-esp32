@@ -52,11 +52,13 @@
 #include <Arduino.h>
 #include <WiFi.h>                     
 #include <ESPmDNS.h>                  
+#include <WiFiUdp.h>
 #include <ArduinoOTA.h>
 #include <WebServer.h>                
 #include <DNSServer.h>
 #include <WiFiManager.h>              
 #include <Ticker.h>                   
+#include <NTPClient.h>
 #include <SPIFFS.h>                   
 #include <ArduinoJson.h>              
 #include <HTTPUpdateServer.h>         
@@ -115,7 +117,7 @@ LiquidCrystal_I2C lcd(0x27, 20, 4);
 const int I2C_SDA_PIN = 21; // Padrão ESP32
 const int I2C_SCL_PIN = 22; // Padrão ESP32
 
-#define FW_VERSION "v1.6.5_070826"
+#define FW_VERSION "v1.6.4_080826"
 
 const char* WIFI_AP_NAME = "Alarme_Setor_ESP32";
 const char* WIFI_AP_PASSWORD = "password";
@@ -129,14 +131,10 @@ char otaLanPassword[64] = "";
 
 // --- VARIÁVEIS DE CONFIGURAÇÃO PERSISTENTE (Salvas via SPIFFS) ---
 #define CONFIG_FILE "/config.json"
-#define CONFIG_TEMP_FILE "/config.tmp"
-#define CONFIG_BACKUP_FILE "/config.bak"
 #define AUTH_CONFIG_FILE "/auth.json"
 bool shouldSaveConfig = false;
 char armTime[9] = "22:00:00";
 char disarmTime[9] = "06:00:00";
-bool fallbackEnabled = true;
-bool fallbackPriority = false;
 long pulseDurationMs = 5000;
 long alarmCycleDurationMs = 500;
 long alarmCycleIntervalMs = 500;
@@ -148,24 +146,21 @@ struct ScheduleSlot {
     char disarm[9];
 };
 
-#define SCHEDULE_SLOTS_PER_DAY 3
-ScheduleSlot weeklySchedule[7][SCHEDULE_SLOTS_PER_DAY];
-ScheduleSlot monthlySchedule[31][SCHEDULE_SLOTS_PER_DAY];
-ScheduleSlot* activeScheduleSlots = nullptr;
-int activeScheduleSlotCount = 0;
-bool activeFallbackSchedule = false;
-int activeScheduleDay = -1;
-int activeScheduleSlotIndex = -1;
+const uint8_t MAX_WINDOWS_PER_DAY = 3;
+ScheduleSlot weeklySchedule[7][MAX_WINDOWS_PER_DAY];
+ScheduleSlot monthlySchedule[31][MAX_WINDOWS_PER_DAY];
+ScheduleSlot activeScheduleWindows[MAX_WINDOWS_PER_DAY];
+uint8_t activeScheduleWindowCount = 0;
 char activeArmTime[9] = "22:00:00";
 char activeDisarmTime[9] = "06:00:00";
 char activeScheduleSource[16] = "fallback";
 
 // --- OBJETOS E ESTADOS ---
+WiFiUDP ntpUDP;
 const long BRAZIL_UTC_OFFSET_SECONDS = -3 * 3600; // Brasil (BRT)
-const time_t MIN_VALID_EPOCH = 1700000000;
+NTPClient ntp(ntpUDP, "br.pool.ntp.org", BRAZIL_UTC_OFFSET_SECONDS, 60000);
 WebServer server(80);                       
 HTTPUpdateServer httpUpdater;              
-WiFiManager wifiManager;
 Ticker ticker;
 String currentTimeFormatted = "--:--:--";
 unsigned long lastCheck = 0;
@@ -176,10 +171,6 @@ bool alarmTestActive = false;
 unsigned long alarmTestStartTime = 0;
 const long alarmTestDurationMs = 2000;
 bool alarmSystemArmed = false;
-bool scheduleExpectedArmed = false;
-bool scheduleMatchStateKnown = false;
-bool lastScheduleMatchState = true;
-unsigned long lastScheduleCommandMs = 0;
 bool alarmTriggered = false;
 int violatedSector = 0;
 int violatedGpio = -1;
@@ -192,44 +183,27 @@ const long debounceDelay = 50;
 int lastButtonReading = HIGH;
 int stableButtonState = HIGH;
 unsigned long lastDebounceTime = 0;
-String lastArmTriggerMinute = "";
 bool waitSensorsNormalizationAfterAck = false;
+bool scheduleStateInitialized = false;
+bool previousInsideArmedWindow = false;
 const unsigned long WIFI_RESET_HOLD_MS = 8000;
 unsigned long wifiResetPressStartMs = 0;
 bool wifiResetTriggered = false;
 bool wifiConfigPortalActive = false;
-unsigned long wifiConfigPortalStartMs = 0;
-const unsigned long WIFI_CONFIG_PORTAL_TIMEOUT_MS = 120000;
-bool mdnsStarted = false;
-bool webServerStarted = false;
-bool otaStarted = false;
-const unsigned long WIFI_RECONNECT_ATTEMPT_INTERVAL_MS = 30000;
-const unsigned long WIFI_RESTART_IF_OFFLINE_MS = 900000;
-unsigned long wifiDisconnectedSinceMs = 0;
-unsigned long lastWifiReconnectAttemptMs = 0;
 const unsigned long LCD_TEMP_MESSAGE_MS = 3000;
 const unsigned long LCD_BACKLIGHT_HOLD_MS = 8000;
 char lcdTempLine3[21] = "";
 unsigned long lcdTempLine3UntilMs = 0;
 unsigned long lcdBacklightUntilMs = 0;
-char lcdLineCache[4][21] = {};
-bool lcdLineCacheValid[4] = { false, false, false, false };
-bool lcdBacklightOn = false;
 
 void lcdPrintLine(uint8_t row, const String& text);
 void requestLcdBacklight(unsigned long durationMs = LCD_BACKLIGHT_HOLD_MS);
-void ensureWifiConnection(unsigned long currentMillis);
 
 const uint8_t EVENT_LOG_CAPACITY = 40;
-#define EVENT_LOG_FILE "/events.ndjson"
-#define EVENT_LOG_ARCHIVE_FILE "/events.prev.ndjson"
-const size_t EVENT_LOG_MAX_BYTES = 32768;
-bool eventPersistenceReady = false;
-bool spiffsReady = false;
 struct EventLogEntry {
     unsigned long uptimeMs;
-    char timeText[20];
-    char message[192];
+    char timeText[10];
+    char message[96];
 };
 EventLogEntry eventLog[EVENT_LOG_CAPACITY];
 uint8_t eventLogHead = 0;
@@ -257,14 +231,7 @@ void addEventLog(const String& message) {
     entry.uptimeMs = millis();
 
     String timeText = currentTimeFormatted;
-    time_t now = time(nullptr);
-    if (now >= MIN_VALID_EPOCH) {
-        struct tm localTm;
-        localtime_r(&now, &localTm);
-        char timestamp[20];
-        strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", &localTm);
-        timeText = timestamp;
-    } else if (timeText.length() < 8) {
+    if (timeText.length() < 8) {
         timeText = "--:--:--";
     }
 
@@ -276,41 +243,7 @@ void addEventLog(const String& message) {
         eventLogCount++;
     }
 
-    if (eventPersistenceReady) {
-        File currentLog = SPIFFS.open(EVENT_LOG_FILE, "r");
-        size_t currentSize = currentLog ? currentLog.size() : 0;
-        if (currentLog) currentLog.close();
-
-        if (currentSize >= EVENT_LOG_MAX_BYTES) {
-            SPIFFS.remove(EVENT_LOG_ARCHIVE_FILE);
-            SPIFFS.rename(EVENT_LOG_FILE, EVENT_LOG_ARCHIVE_FILE);
-        }
-
-        File persistentLog = SPIFFS.open(EVENT_LOG_FILE, "a");
-        if (persistentLog) {
-            StaticJsonDocument<384> eventDoc;
-            eventDoc["uptime_ms"] = entry.uptimeMs;
-            eventDoc["time"] = entry.timeText;
-            eventDoc["message"] = entry.message;
-            serializeJson(eventDoc, persistentLog);
-            persistentLog.println();
-            persistentLog.close();
-        }
-    }
-
     Serial.println("[EVENT] " + String(entry.timeText) + " " + message);
-}
-
-bool isScheduleStateMatching() {
-    return alarmSystemArmed == scheduleExpectedArmed;
-}
-
-String activeScheduleContext() {
-    String context = "fonte=" + String(activeScheduleSource);
-    if (activeScheduleDay >= 0) context += " dia=" + String(activeScheduleDay);
-    if (activeScheduleSlotIndex >= 0) context += " intervalo=" + String(activeScheduleSlotIndex + 1);
-    context += " janela=" + String(activeArmTime) + "-" + String(activeDisarmTime);
-    return context;
 }
 
 void writeRgbCommonAnodeLevels(uint8_t redLevel, uint8_t greenLevel, uint8_t blueLevel) {
@@ -355,7 +288,6 @@ void tick() {
 
 void configModeCallback (WiFiManager *myWiFiManager) {
     wifiConfigPortalActive = true;
-    wifiConfigPortalStartMs = millis();
     ticker.attach(0.2, tick);
 
     requestLcdBacklight(20000);
@@ -387,8 +319,6 @@ void ensureCredentialNotEmpty(char* destination, size_t destinationSize, size_t 
 }
 
 bool saveAuthConfig() {
-    if (!spiffsReady) return false;
-
     DynamicJsonDocument doc(1024);
     doc["control_user"] = controlUser;
     doc["control_pass"] = controlPassword;
@@ -407,9 +337,7 @@ bool saveAuthConfig() {
 void loadAuthConfig() {
     bool mustSave = false;
 
-    if (!spiffsReady) {
-        mustSave = true;
-    } else if (SPIFFS.exists(AUTH_CONFIG_FILE)) {
+    if (SPIFFS.exists(AUTH_CONFIG_FILE)) {
         File authFile = SPIFFS.open(AUTH_CONFIG_FILE, "r");
         if (authFile) {
             DynamicJsonDocument doc(1024);
@@ -506,121 +434,43 @@ void setScheduleSlotDefault(ScheduleSlot& slot, bool enabled, const char* arm, c
     strlcpy(slot.disarm, disarm, sizeof(slot.disarm));
 }
 
+void setDayScheduleDefault(ScheduleSlot daySlots[], bool firstSlotEnabled, const char* arm, const char* disarm) {
+    for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY; slotIndex++) {
+        bool enabled = (slotIndex == 0) ? firstSlotEnabled : false;
+        setScheduleSlotDefault(daySlots[slotIndex], enabled, arm, disarm);
+    }
+}
+
 void initDefaultSchedules() {
-    for (int day = 0; day < 7; day++) {
-        for (int slot = 0; slot < SCHEDULE_SLOTS_PER_DAY; slot++) {
-            setScheduleSlotDefault(weeklySchedule[day][slot], slot == 0, armTime, disarmTime);
-        }
+    for (int index = 0; index < 7; index++) {
+        setDayScheduleDefault(weeklySchedule[index], true, armTime, disarmTime);
     }
 
-    for (int day = 0; day < 31; day++) {
-        for (int slot = 0; slot < SCHEDULE_SLOTS_PER_DAY; slot++) {
-            setScheduleSlotDefault(monthlySchedule[day][slot], false, armTime, disarmTime);
-        }
+    for (int index = 0; index < 31; index++) {
+        setDayScheduleDefault(monthlySchedule[index], false, armTime, disarmTime);
+    }
+}
+
+void sanitizeDaySchedule(ScheduleSlot daySlots[]) {
+    for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY; slotIndex++) {
+        String arm = String(daySlots[slotIndex].arm);
+        String disarm = String(daySlots[slotIndex].disarm);
+
+        if (!normalizeTimeString(arm)) arm = String(armTime);
+        if (!normalizeTimeString(disarm)) disarm = String(disarmTime);
+
+        strlcpy(daySlots[slotIndex].arm, arm.c_str(), sizeof(daySlots[slotIndex].arm));
+        strlcpy(daySlots[slotIndex].disarm, disarm.c_str(), sizeof(daySlots[slotIndex].disarm));
     }
 }
 
 void sanitizeSchedules() {
-    for (int day = 0; day < 31; day++) {
-        int slotCount = day < 7 ? SCHEDULE_SLOTS_PER_DAY * 2 : SCHEDULE_SLOTS_PER_DAY;
-        for (int combinedSlot = 0; combinedSlot < slotCount; combinedSlot++) {
-            ScheduleSlot& scheduleSlot = combinedSlot < SCHEDULE_SLOTS_PER_DAY
-                ? monthlySchedule[day][combinedSlot]
-                : weeklySchedule[day][combinedSlot - SCHEDULE_SLOTS_PER_DAY];
-            String arm = String(scheduleSlot.arm);
-            String disarm = String(scheduleSlot.disarm);
-
-            if (!normalizeTimeString(arm)) arm = String(armTime);
-            if (!normalizeTimeString(disarm)) disarm = String(disarmTime);
-
-            strlcpy(scheduleSlot.arm, arm.c_str(), sizeof(scheduleSlot.arm));
-            strlcpy(scheduleSlot.disarm, disarm.c_str(), sizeof(scheduleSlot.disarm));
-        }
-    }
-}
-
-bool hasEnabledScheduleSlot(ScheduleSlot* slots) {
-    for (int slot = 0; slot < SCHEDULE_SLOTS_PER_DAY; slot++) {
-        if (slots[slot].enabled) return true;
-    }
-    return false;
-}
-
-bool getCurrentDateParts(int& weekDay, int& monthDay) {
-    time_t now = time(nullptr);
-    if (now < MIN_VALID_EPOCH) return false;
-
-    struct tm localTm;
-    localtime_r(&now, &localTm);
-
-    weekDay = localTm.tm_wday;
-    monthDay = localTm.tm_mday;
-
-    if (weekDay < 0 || weekDay > 6 || monthDay < 1 || monthDay > 31) {
-        return false;
-    }
-    return true;
-}
-
-void selectActiveSchedule() {
-    int weekDay = -1;
-    int monthDay = -1;
-
-    activeScheduleSlots = nullptr;
-    activeScheduleSlotCount = 0;
-    activeFallbackSchedule = false;
-    activeScheduleDay = -1;
-    activeScheduleSlotIndex = -1;
-    activeArmTime[0] = '\0';
-    activeDisarmTime[0] = '\0';
-    strlcpy(activeScheduleSource, "none", sizeof(activeScheduleSource));
-
-    if (fallbackEnabled && fallbackPriority) {
-        strlcpy(activeArmTime, armTime, sizeof(activeArmTime));
-        strlcpy(activeDisarmTime, disarmTime, sizeof(activeDisarmTime));
-        strlcpy(activeScheduleSource, "fallback", sizeof(activeScheduleSource));
-        activeFallbackSchedule = true;
-        activeScheduleSlotIndex = 0;
-        return;
+    for (int index = 0; index < 7; index++) {
+        sanitizeDaySchedule(weeklySchedule[index]);
     }
 
-    if (!getCurrentDateParts(weekDay, monthDay)) {
-        if (fallbackEnabled) {
-            strlcpy(activeArmTime, armTime, sizeof(activeArmTime));
-            strlcpy(activeDisarmTime, disarmTime, sizeof(activeDisarmTime));
-            strlcpy(activeScheduleSource, "fallback", sizeof(activeScheduleSource));
-            activeFallbackSchedule = true;
-            activeScheduleSlotIndex = 0;
-        }
-        return;
-    }
-
-    ScheduleSlot* monthSlots = monthlySchedule[monthDay - 1];
-    if (hasEnabledScheduleSlot(monthSlots)) {
-        activeScheduleSlots = monthSlots;
-        activeScheduleSlotCount = SCHEDULE_SLOTS_PER_DAY;
-        strlcpy(activeScheduleSource, "monthly", sizeof(activeScheduleSource));
-        activeScheduleDay = monthDay;
-    } else if (hasEnabledScheduleSlot(weeklySchedule[weekDay])) {
-        activeScheduleSlots = weeklySchedule[weekDay];
-        activeScheduleSlotCount = SCHEDULE_SLOTS_PER_DAY;
-        strlcpy(activeScheduleSource, "weekly", sizeof(activeScheduleSource));
-        activeScheduleDay = weekDay;
-    } else if (fallbackEnabled) {
-        strlcpy(activeArmTime, armTime, sizeof(activeArmTime));
-        strlcpy(activeDisarmTime, disarmTime, sizeof(activeDisarmTime));
-        strlcpy(activeScheduleSource, "fallback", sizeof(activeScheduleSource));
-        activeFallbackSchedule = true;
-        activeScheduleSlotIndex = 0;
-        return;
-    }
-
-    for (int slot = 0; slot < activeScheduleSlotCount; slot++) {
-        if (!activeScheduleSlots[slot].enabled) continue;
-        strlcpy(activeArmTime, activeScheduleSlots[slot].arm, sizeof(activeArmTime));
-        strlcpy(activeDisarmTime, activeScheduleSlots[slot].disarm, sizeof(activeDisarmTime));
-        activeScheduleSlotIndex = slot;
-        break;
+    for (int index = 0; index < 31; index++) {
+        sanitizeDaySchedule(monthlySchedule[index]);
     }
 }
 
@@ -644,35 +494,96 @@ bool isInsideArmedWindow(const String& currentTime, const String& armTimeStr, co
     return (nowSeconds >= armSeconds || nowSeconds < disarmSeconds);
 }
 
-bool isInsideActiveSchedule(const String& currentTime) {
-    if (activeFallbackSchedule) {
-        return isInsideArmedWindow(currentTime, String(armTime), String(disarmTime));
-    }
-
-    for (int slot = 0; slot < activeScheduleSlotCount; slot++) {
-        ScheduleSlot& scheduleSlot = activeScheduleSlots[slot];
-        if (!scheduleSlot.enabled) continue;
-        if (isInsideArmedWindow(currentTime, String(scheduleSlot.arm), String(scheduleSlot.disarm))) {
-            strlcpy(activeArmTime, scheduleSlot.arm, sizeof(activeArmTime));
-            strlcpy(activeDisarmTime, scheduleSlot.disarm, sizeof(activeDisarmTime));
-            activeScheduleSlotIndex = slot;
-            return true;
-        }
+bool dayHasEnabledSlots(const ScheduleSlot daySlots[]) {
+    for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY; slotIndex++) {
+        if (daySlots[slotIndex].enabled) return true;
     }
     return false;
 }
 
-bool activeScheduleStartsAtMinute(const String& currentMinute) {
-    if (activeFallbackSchedule) {
-        return currentMinute.equals(String(armTime).substring(0, 5));
+void copyDayToActiveSchedule(const ScheduleSlot daySlots[]) {
+    activeScheduleWindowCount = 0;
+    for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY; slotIndex++) {
+        if (!daySlots[slotIndex].enabled) continue;
+
+        activeScheduleWindows[activeScheduleWindowCount] = daySlots[slotIndex];
+        activeScheduleWindowCount++;
+        if (activeScheduleWindowCount >= MAX_WINDOWS_PER_DAY) break;
+    }
+}
+
+void setActiveWindowSummary(const String& currentTime) {
+    if (activeScheduleWindowCount == 0) {
+        strlcpy(activeArmTime, armTime, sizeof(activeArmTime));
+        strlcpy(activeDisarmTime, disarmTime, sizeof(activeDisarmTime));
+        return;
     }
 
-    for (int slot = 0; slot < activeScheduleSlotCount; slot++) {
-        ScheduleSlot& scheduleSlot = activeScheduleSlots[slot];
-        if (scheduleSlot.enabled && currentMinute.equals(String(scheduleSlot.arm).substring(0, 5))) {
-            strlcpy(activeArmTime, scheduleSlot.arm, sizeof(activeArmTime));
-            strlcpy(activeDisarmTime, scheduleSlot.disarm, sizeof(activeDisarmTime));
-            activeScheduleSlotIndex = slot;
+    strlcpy(activeArmTime, activeScheduleWindows[0].arm, sizeof(activeArmTime));
+    strlcpy(activeDisarmTime, activeScheduleWindows[0].disarm, sizeof(activeDisarmTime));
+
+    for (int index = 0; index < activeScheduleWindowCount; index++) {
+        if (isInsideArmedWindow(currentTime, String(activeScheduleWindows[index].arm), String(activeScheduleWindows[index].disarm))) {
+            strlcpy(activeArmTime, activeScheduleWindows[index].arm, sizeof(activeArmTime));
+            strlcpy(activeDisarmTime, activeScheduleWindows[index].disarm, sizeof(activeDisarmTime));
+            return;
+        }
+    }
+}
+
+bool getCurrentDateParts(int& weekDay, int& monthDay) {
+    unsigned long epoch = ntp.getEpochTime();
+    if (epoch < 100000) return false;
+
+    time_t localEpoch = (time_t)epoch;
+    struct tm localTm;
+    gmtime_r(&localEpoch, &localTm);
+
+    weekDay = localTm.tm_wday;
+    monthDay = localTm.tm_mday;
+
+    if (weekDay < 0 || weekDay > 6 || monthDay < 1 || monthDay > 31) {
+        return false;
+    }
+    return true;
+}
+
+void selectActiveSchedule() {
+    int weekDay = -1;
+    int monthDay = -1;
+
+    setDayScheduleDefault(activeScheduleWindows, true, armTime, disarmTime);
+    activeScheduleWindowCount = 1;
+    strlcpy(activeArmTime, armTime, sizeof(activeArmTime));
+    strlcpy(activeDisarmTime, disarmTime, sizeof(activeDisarmTime));
+    strlcpy(activeScheduleSource, "fallback", sizeof(activeScheduleSource));
+
+    if (!getCurrentDateParts(weekDay, monthDay)) {
+        setActiveWindowSummary(currentTimeFormatted);
+        return;
+    }
+
+    if (dayHasEnabledSlots(monthlySchedule[monthDay - 1])) {
+        copyDayToActiveSchedule(monthlySchedule[monthDay - 1]);
+        strlcpy(activeScheduleSource, "monthly", sizeof(activeScheduleSource));
+        setActiveWindowSummary(currentTimeFormatted);
+        return;
+    }
+
+    if (dayHasEnabledSlots(weeklySchedule[weekDay])) {
+        copyDayToActiveSchedule(weeklySchedule[weekDay]);
+        strlcpy(activeScheduleSource, "weekly", sizeof(activeScheduleSource));
+        setActiveWindowSummary(currentTimeFormatted);
+        return;
+    }
+
+    setActiveWindowSummary(currentTimeFormatted);
+}
+
+bool isInsideAnyArmedWindow(const String& currentTime, const ScheduleSlot scheduleSlots[], int slotCount) {
+    for (int slotIndex = 0; slotIndex < slotCount; slotIndex++) {
+        if (!scheduleSlots[slotIndex].enabled) continue;
+        if (isInsideArmedWindow(currentTime, String(scheduleSlots[slotIndex].arm), String(scheduleSlots[slotIndex].disarm))) {
             return true;
         }
     }
@@ -779,37 +690,18 @@ String getViolationOrderText() {
 }
 
 void lcdPrintLine(uint8_t row, const String& text) {
-    if (row >= 4) return;
-
     String line = text;
     if (line.length() > 20) {
         line = line.substring(0, 20);
     }
 
-    char paddedLine[21];
-    memset(paddedLine, ' ', 20);
-    memcpy(paddedLine, line.c_str(), line.length());
-    paddedLine[20] = '\0';
-
-    if (lcdLineCacheValid[row] && strcmp(lcdLineCache[row], paddedLine) == 0) {
-        return;
-    }
-
     lcd.setCursor(0, row);
-    lcd.print(paddedLine);
-    strlcpy(lcdLineCache[row], paddedLine, sizeof(lcdLineCache[row]));
-    lcdLineCacheValid[row] = true;
-}
+    lcd.print(line);
 
-void setLcdBacklight(bool enabled) {
-    if (lcdBacklightOn == enabled) return;
-
-    if (enabled) {
-        lcd.backlight();
-    } else {
-        lcd.noBacklight();
+    int spacesToFill = 20 - line.length();
+    for (int index = 0; index < spacesToFill; index++) {
+        lcd.print(' ');
     }
-    lcdBacklightOn = enabled;
 }
 
 void showTemporaryLcdLine3(const String& text, unsigned long durationMs = LCD_TEMP_MESSAGE_MS) {
@@ -829,7 +721,7 @@ void requestLcdBacklight(unsigned long durationMs) {
     if ((long)(requestedUntil - lcdBacklightUntilMs) > 0) {
         lcdBacklightUntilMs = requestedUntil;
     }
-    setLcdBacklight(true);
+    lcd.backlight();
 }
 
 void applyLcdBacklightPolicy() {
@@ -837,7 +729,11 @@ void applyLcdBacklightPolicy() {
     bool holdActive = (long)(millis() - lcdBacklightUntilMs) < 0;
 
     // Liga durante eventos ou janela temporaria; fora disso, desliga.
-    setLcdBacklight(criticalState || holdActive);
+    if (criticalState || holdActive) {
+        lcd.backlight();
+    } else {
+        lcd.noBacklight();
+    }
 }
 
 void updateLcdStatus() {
@@ -873,119 +769,7 @@ void updateLcdStatus() {
     }
 }
 
-void ensureWifiConnection(unsigned long currentMillis) {
-    if (WiFi.status() == WL_CONNECTED) {
-        if (wifiConfigPortalActive) {
-            wifiManager.stopConfigPortal();
-            wifiConfigPortalActive = false;
-            ticker.detach();
-            digitalWrite(BUILTIN_LED, LOW);
-        }
-        if (!webServerStarted) {
-            server.begin();
-            webServerStarted = true;
-            addEventLog("Servidor web iniciado");
-        }
-        if (!otaStarted) {
-            ArduinoOTA.begin();
-            otaStarted = true;
-            addEventLog("OTA LAN pronto host=" + String(OTA_HOSTNAME));
-        }
-        if (!mdnsStarted && MDNS.begin("alarmeesp")) {
-            MDNS.addService("http", "tcp", 80);
-            mdnsStarted = true;
-            addEventLog("mDNS ativo em alarmeesp.local");
-        }
-        if (wifiDisconnectedSinceMs != 0) {
-            addEventLog("Wi-Fi reconectado IP=" + WiFi.localIP().toString());
-        }
-        wifiDisconnectedSinceMs = 0;
-        return;
-    }
-
-    if (wifiDisconnectedSinceMs == 0) {
-        wifiDisconnectedSinceMs = currentMillis;
-        if (webServerStarted) {
-            server.stop();
-            webServerStarted = false;
-        }
-        if (mdnsStarted) {
-            MDNS.end();
-            mdnsStarted = false;
-        }
-        // Permite uma tentativa imediata quando a desconexao e detectada.
-        lastWifiReconnectAttemptMs = currentMillis - WIFI_RECONNECT_ATTEMPT_INTERVAL_MS;
-        addEventLog("Wi-Fi desconectado, iniciando reconexao automatica");
-    }
-
-    if (wifiConfigPortalActive) {
-        if (currentMillis - wifiConfigPortalStartMs >= WIFI_CONFIG_PORTAL_TIMEOUT_MS) {
-            wifiConfigPortalActive = false;
-            ticker.detach();
-            digitalWrite(BUILTIN_LED, LOW);
-            addEventLog("Portal de configuracao Wi-Fi encerrado por timeout");
-        } else {
-            return;
-        }
-    }
-
-    if (currentMillis - lastWifiReconnectAttemptMs >= WIFI_RECONNECT_ATTEMPT_INTERVAL_MS) {
-        lastWifiReconnectAttemptMs = currentMillis;
-        WiFi.reconnect();
-        addEventLog("Tentativa de reconexao Wi-Fi");
-    }
-
-    if (currentMillis - wifiDisconnectedSinceMs >= WIFI_RESTART_IF_OFFLINE_MS) {
-        addEventLog("Wi-Fi offline por muito tempo, reiniciando ESP32");
-        delay(150);
-        ESP.restart();
-    }
-}
-
-bool isValidConfigFile(const char* path) {
-    if (!SPIFFS.exists(path)) return false;
-
-    File configFile = SPIFFS.open(path, "r");
-    if (!configFile || configFile.size() == 0) {
-        if (configFile) configFile.close();
-        return false;
-    }
-
-    DynamicJsonDocument doc(32768);
-    DeserializationError error = deserializeJson(doc, configFile);
-    configFile.close();
-    if (error || !doc.is<JsonObject>()) return false;
-
-    String storedArmTime = doc["arm_time"] | "";
-    String storedDisarmTime = doc["disarm_time"] | "";
-    return normalizeTimeString(storedArmTime) && normalizeTimeString(storedDisarmTime);
-}
-
-void recoverConfigFiles() {
-    if (isValidConfigFile(CONFIG_FILE)) {
-        if (SPIFFS.exists(CONFIG_TEMP_FILE)) SPIFFS.remove(CONFIG_TEMP_FILE);
-        return;
-    }
-
-    if (SPIFFS.exists(CONFIG_FILE)) SPIFFS.remove(CONFIG_FILE);
-
-    if (isValidConfigFile(CONFIG_TEMP_FILE) && SPIFFS.rename(CONFIG_TEMP_FILE, CONFIG_FILE)) {
-        addEventLog("Configuracao recuperada do arquivo temporario");
-        return;
-    }
-
-    if (SPIFFS.exists(CONFIG_TEMP_FILE)) SPIFFS.remove(CONFIG_TEMP_FILE);
-    if (isValidConfigFile(CONFIG_BACKUP_FILE) && SPIFFS.rename(CONFIG_BACKUP_FILE, CONFIG_FILE)) {
-        addEventLog("Configuracao recuperada do backup");
-        return;
-    }
-
-    addEventLog("Configuracao persistente invalida; usando valores padrao");
-}
-
 void loadConfig() {
-    if (!spiffsReady) return;
-
     if (SPIFFS.exists(CONFIG_FILE)) {
         File configFile = SPIFFS.open(CONFIG_FILE, "r");
         if (configFile) {
@@ -994,8 +778,6 @@ void loadConfig() {
             if (!error) {
                 if (doc.containsKey("arm_time")) { strlcpy(armTime, doc["arm_time"], sizeof(armTime)); }
                 if (doc.containsKey("disarm_time")) { strlcpy(disarmTime, doc["disarm_time"], sizeof(disarmTime)); }
-                if (doc.containsKey("fallback_enabled")) { fallbackEnabled = doc["fallback_enabled"].as<bool>(); }
-                if (doc.containsKey("fallback_priority")) { fallbackPriority = doc["fallback_priority"].as<bool>(); }
                 if (doc.containsKey("pulse_duration")) { pulseDurationMs = doc["pulse_duration"].as<long>(); }
                 
                 if (doc.containsKey("cycle_on")) { alarmCycleDurationMs = doc["cycle_on"].as<long>(); }
@@ -1005,22 +787,37 @@ void loadConfig() {
                 JsonArray weekly = doc["weekly_schedule"].as<JsonArray>();
                 if (!weekly.isNull()) {
                     int idx = 0;
-                    for (JsonObject item : weekly) {
+                    for (JsonVariant itemVariant : weekly) {
                         if (idx >= 7) break;
-                        JsonArray slots = item["slots"].as<JsonArray>();
-                        if (slots.isNull()) {
-                            weeklySchedule[idx][0].enabled = item["enabled"] | false;
-                            strlcpy(weeklySchedule[idx][0].arm, item["arm_time"] | armTime, sizeof(weeklySchedule[idx][0].arm));
-                            strlcpy(weeklySchedule[idx][0].disarm, item["disarm_time"] | disarmTime, sizeof(weeklySchedule[idx][0].disarm));
-                        } else {
-                            int slotIndex = 0;
-                            for (JsonObject slot : slots) {
-                                if (slotIndex >= SCHEDULE_SLOTS_PER_DAY) break;
-                                weeklySchedule[idx][slotIndex].enabled = slot["enabled"] | false;
-                                strlcpy(weeklySchedule[idx][slotIndex].arm, slot["arm_time"] | armTime, sizeof(weeklySchedule[idx][slotIndex].arm));
-                                strlcpy(weeklySchedule[idx][slotIndex].disarm, slot["disarm_time"] | disarmTime, sizeof(weeklySchedule[idx][slotIndex].disarm));
-                                slotIndex++;
+                        JsonObject dayObj = itemVariant.as<JsonObject>();
+                        JsonArray windows = dayObj["windows"].as<JsonArray>();
+
+                        if (!windows.isNull()) {
+                            setDayScheduleDefault(weeklySchedule[idx], false, armTime, disarmTime);
+                            for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY && slotIndex < (int)windows.size(); slotIndex++) {
+                                JsonObject slotObj = windows[slotIndex].as<JsonObject>();
+                                bool enabled = slotObj["enabled"] | false;
+
+                                String arm = String((const char*)(slotObj["arm_time"] | armTime));
+                                String disarm = String((const char*)(slotObj["disarm_time"] | disarmTime));
+                                if (!normalizeTimeString(arm)) arm = String(armTime);
+                                if (!normalizeTimeString(disarm)) disarm = String(disarmTime);
+
+                                weeklySchedule[idx][slotIndex].enabled = enabled;
+                                strlcpy(weeklySchedule[idx][slotIndex].arm, arm.c_str(), sizeof(weeklySchedule[idx][slotIndex].arm));
+                                strlcpy(weeklySchedule[idx][slotIndex].disarm, disarm.c_str(), sizeof(weeklySchedule[idx][slotIndex].disarm));
                             }
+                        } else {
+                            bool enabled = dayObj["enabled"] | false;
+                            String arm = String((const char*)(dayObj["arm_time"] | armTime));
+                            String disarm = String((const char*)(dayObj["disarm_time"] | disarmTime));
+                            if (!normalizeTimeString(arm)) arm = String(armTime);
+                            if (!normalizeTimeString(disarm)) disarm = String(disarmTime);
+
+                            setDayScheduleDefault(weeklySchedule[idx], false, armTime, disarmTime);
+                            weeklySchedule[idx][0].enabled = enabled;
+                            strlcpy(weeklySchedule[idx][0].arm, arm.c_str(), sizeof(weeklySchedule[idx][0].arm));
+                            strlcpy(weeklySchedule[idx][0].disarm, disarm.c_str(), sizeof(weeklySchedule[idx][0].disarm));
                         }
                         idx++;
                     }
@@ -1029,22 +826,37 @@ void loadConfig() {
                 JsonArray monthly = doc["monthly_schedule"].as<JsonArray>();
                 if (!monthly.isNull()) {
                     int idx = 0;
-                    for (JsonObject item : monthly) {
+                    for (JsonVariant itemVariant : monthly) {
                         if (idx >= 31) break;
-                        JsonArray slots = item["slots"].as<JsonArray>();
-                        if (slots.isNull()) {
-                            monthlySchedule[idx][0].enabled = item["enabled"] | false;
-                            strlcpy(monthlySchedule[idx][0].arm, item["arm_time"] | armTime, sizeof(monthlySchedule[idx][0].arm));
-                            strlcpy(monthlySchedule[idx][0].disarm, item["disarm_time"] | disarmTime, sizeof(monthlySchedule[idx][0].disarm));
-                        } else {
-                            int slotIndex = 0;
-                            for (JsonObject slot : slots) {
-                                if (slotIndex >= SCHEDULE_SLOTS_PER_DAY) break;
-                                monthlySchedule[idx][slotIndex].enabled = slot["enabled"] | false;
-                                strlcpy(monthlySchedule[idx][slotIndex].arm, slot["arm_time"] | armTime, sizeof(monthlySchedule[idx][slotIndex].arm));
-                                strlcpy(monthlySchedule[idx][slotIndex].disarm, slot["disarm_time"] | disarmTime, sizeof(monthlySchedule[idx][slotIndex].disarm));
-                                slotIndex++;
+                        JsonObject dayObj = itemVariant.as<JsonObject>();
+                        JsonArray windows = dayObj["windows"].as<JsonArray>();
+
+                        if (!windows.isNull()) {
+                            setDayScheduleDefault(monthlySchedule[idx], false, armTime, disarmTime);
+                            for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY && slotIndex < (int)windows.size(); slotIndex++) {
+                                JsonObject slotObj = windows[slotIndex].as<JsonObject>();
+                                bool enabled = slotObj["enabled"] | false;
+
+                                String arm = String((const char*)(slotObj["arm_time"] | armTime));
+                                String disarm = String((const char*)(slotObj["disarm_time"] | disarmTime));
+                                if (!normalizeTimeString(arm)) arm = String(armTime);
+                                if (!normalizeTimeString(disarm)) disarm = String(disarmTime);
+
+                                monthlySchedule[idx][slotIndex].enabled = enabled;
+                                strlcpy(monthlySchedule[idx][slotIndex].arm, arm.c_str(), sizeof(monthlySchedule[idx][slotIndex].arm));
+                                strlcpy(monthlySchedule[idx][slotIndex].disarm, disarm.c_str(), sizeof(monthlySchedule[idx][slotIndex].disarm));
                             }
+                        } else {
+                            bool enabled = dayObj["enabled"] | false;
+                            String arm = String((const char*)(dayObj["arm_time"] | armTime));
+                            String disarm = String((const char*)(dayObj["disarm_time"] | disarmTime));
+                            if (!normalizeTimeString(arm)) arm = String(armTime);
+                            if (!normalizeTimeString(disarm)) disarm = String(disarmTime);
+
+                            setDayScheduleDefault(monthlySchedule[idx], false, armTime, disarmTime);
+                            monthlySchedule[idx][0].enabled = enabled;
+                            strlcpy(monthlySchedule[idx][0].arm, arm.c_str(), sizeof(monthlySchedule[idx][0].arm));
+                            strlcpy(monthlySchedule[idx][0].disarm, disarm.c_str(), sizeof(monthlySchedule[idx][0].disarm));
                         }
                         idx++;
                     }
@@ -1060,15 +872,11 @@ void loadConfig() {
     }
 }
 
-bool saveConfig() {
-    if (!shouldSaveConfig) return true;
-    if (!spiffsReady) return false;
-
+void saveConfig() {
+    if (!shouldSaveConfig) return;
     DynamicJsonDocument doc(32768);
     doc["arm_time"] = armTime;
     doc["disarm_time"] = disarmTime;
-    doc["fallback_enabled"] = fallbackEnabled;
-    doc["fallback_priority"] = fallbackPriority;
     doc["pulse_duration"] = pulseDurationMs;
     
     doc["cycle_on"] = alarmCycleDurationMs;
@@ -1076,55 +884,66 @@ bool saveConfig() {
     doc["timeout_s"] = alarmTimeoutMs / 1000; 
 
     JsonArray weekly = doc.createNestedArray("weekly_schedule");
-    for (int day = 0; day < 7; day++) {
-        JsonObject item = weekly.createNestedObject();
-        JsonArray slots = item.createNestedArray("slots");
-        for (int slot = 0; slot < SCHEDULE_SLOTS_PER_DAY; slot++) {
-            JsonObject slotItem = slots.createNestedObject();
-            slotItem["enabled"] = weeklySchedule[day][slot].enabled;
-            slotItem["arm_time"] = weeklySchedule[day][slot].arm;
-            slotItem["disarm_time"] = weeklySchedule[day][slot].disarm;
+    for (int index = 0; index < 7; index++) {
+        JsonObject dayItem = weekly.createNestedObject();
+        dayItem["day_index"] = index;
+
+        bool firstEnabledFound = false;
+        JsonArray windows = dayItem.createNestedArray("windows");
+        for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY; slotIndex++) {
+            JsonObject slot = windows.createNestedObject();
+            slot["enabled"] = weeklySchedule[index][slotIndex].enabled;
+            slot["arm_time"] = weeklySchedule[index][slotIndex].arm;
+            slot["disarm_time"] = weeklySchedule[index][slotIndex].disarm;
+
+            if (!firstEnabledFound && weeklySchedule[index][slotIndex].enabled) {
+                dayItem["enabled"] = true;
+                dayItem["arm_time"] = weeklySchedule[index][slotIndex].arm;
+                dayItem["disarm_time"] = weeklySchedule[index][slotIndex].disarm;
+                firstEnabledFound = true;
+            }
+        }
+
+        if (!firstEnabledFound) {
+            dayItem["enabled"] = false;
+            dayItem["arm_time"] = weeklySchedule[index][0].arm;
+            dayItem["disarm_time"] = weeklySchedule[index][0].disarm;
         }
     }
 
     JsonArray monthly = doc.createNestedArray("monthly_schedule");
-    for (int day = 0; day < 31; day++) {
-        JsonObject item = monthly.createNestedObject();
-        JsonArray slots = item.createNestedArray("slots");
-        for (int slot = 0; slot < SCHEDULE_SLOTS_PER_DAY; slot++) {
-            JsonObject slotItem = slots.createNestedObject();
-            slotItem["enabled"] = monthlySchedule[day][slot].enabled;
-            slotItem["arm_time"] = monthlySchedule[day][slot].arm;
-            slotItem["disarm_time"] = monthlySchedule[day][slot].disarm;
+    for (int index = 0; index < 31; index++) {
+        JsonObject dayItem = monthly.createNestedObject();
+        dayItem["day"] = index + 1;
+
+        bool firstEnabledFound = false;
+        JsonArray windows = dayItem.createNestedArray("windows");
+        for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY; slotIndex++) {
+            JsonObject slot = windows.createNestedObject();
+            slot["enabled"] = monthlySchedule[index][slotIndex].enabled;
+            slot["arm_time"] = monthlySchedule[index][slotIndex].arm;
+            slot["disarm_time"] = monthlySchedule[index][slotIndex].disarm;
+
+            if (!firstEnabledFound && monthlySchedule[index][slotIndex].enabled) {
+                dayItem["enabled"] = true;
+                dayItem["arm_time"] = monthlySchedule[index][slotIndex].arm;
+                dayItem["disarm_time"] = monthlySchedule[index][slotIndex].disarm;
+                firstEnabledFound = true;
+            }
+        }
+
+        if (!firstEnabledFound) {
+            dayItem["enabled"] = false;
+            dayItem["arm_time"] = monthlySchedule[index][0].arm;
+            dayItem["disarm_time"] = monthlySchedule[index][0].disarm;
         }
     }
     
-    if (SPIFFS.exists(CONFIG_TEMP_FILE)) SPIFFS.remove(CONFIG_TEMP_FILE);
-    File configFile = SPIFFS.open(CONFIG_TEMP_FILE, "w");
-    if (!configFile) return false;
-
-    size_t bytesWritten = serializeJson(doc, configFile);
-    configFile.flush();
+    File configFile = SPIFFS.open(CONFIG_FILE, "w");
+    if (!configFile) { return; }
+    serializeJson(doc, configFile);
     configFile.close();
-    if (bytesWritten == 0 || !isValidConfigFile(CONFIG_TEMP_FILE)) {
-        SPIFFS.remove(CONFIG_TEMP_FILE);
-        return false;
-    }
-
-    if (SPIFFS.exists(CONFIG_BACKUP_FILE)) SPIFFS.remove(CONFIG_BACKUP_FILE);
-    if (SPIFFS.exists(CONFIG_FILE) && !SPIFFS.rename(CONFIG_FILE, CONFIG_BACKUP_FILE)) {
-        SPIFFS.remove(CONFIG_TEMP_FILE);
-        return false;
-    }
-
-    if (!SPIFFS.rename(CONFIG_TEMP_FILE, CONFIG_FILE) || !isValidConfigFile(CONFIG_FILE)) {
-        if (SPIFFS.exists(CONFIG_FILE)) SPIFFS.remove(CONFIG_FILE);
-        if (SPIFFS.exists(CONFIG_BACKUP_FILE)) SPIFFS.rename(CONFIG_BACKUP_FILE, CONFIG_FILE);
-        return false;
-    }
-
     shouldSaveConfig = false;
-    return true;
 }
 
 // --- AÇÃO CRÍTICA: Lógica de Reconhecimento e Rearme ---
@@ -1170,8 +989,6 @@ void setNoCacheHeaders() {
 }
 
 bool sendSpiffsFile(const char* path, const char* contentType) {
-    if (!spiffsReady) return false;
-
     File file = SPIFFS.open(path, "r");
     if (!file) {
         return false;
@@ -1242,7 +1059,7 @@ const char* FALLBACK_DIAG_HTML = R"HTML(
 
 // --- WEB HANDLERS ---
 void handleStatusAPI() {
-    DynamicJsonDocument doc(1536);
+    DynamicJsonDocument doc(2048);
     bool reed1Active = digitalRead(REED1_PIN) == LOW;
     bool reed2Active = digitalRead(REED2_PIN) == LOW;
     bool reed3Active = digitalRead(REED3_PIN) == LOW;
@@ -1254,10 +1071,6 @@ void handleStatusAPI() {
     doc["alarm_triggered"] = alarmTriggered; 
     doc["pulse_relay"] = digitalRead(RELAY_PULSE_PIN) == HIGH;
     doc["alarm_armed"] = alarmSystemArmed;
-    doc["schedule_expected_armed"] = scheduleExpectedArmed;
-    doc["schedule_state_matching"] = isScheduleStateMatching();
-    doc["active_schedule_day"] = activeScheduleDay;
-    doc["active_schedule_slot"] = activeScheduleSlotIndex >= 0 ? activeScheduleSlotIndex + 1 : 0;
     doc["reed1_active"] = reed1Active;
     doc["reed2_active"] = reed2Active;
     doc["reed3_active"] = reed3Active;
@@ -1275,6 +1088,7 @@ void handleStatusAPI() {
     doc["violated_count"] = getViolatedCount();
     doc["active_arm_time"] = activeArmTime;
     doc["active_disarm_time"] = activeDisarmTime;
+    doc["active_window_count"] = activeScheduleWindowCount;
     doc["schedule_source"] = activeScheduleSource;
     
     String jsonResponse;
@@ -1288,37 +1102,64 @@ void handleConfigAPI() {
     doc["fw_version"] = FW_VERSION;
     doc["arm_time"] = String(armTime);
     doc["disarm_time"] = String(disarmTime);
-    doc["fallback_enabled"] = fallbackEnabled;
-    doc["fallback_priority"] = fallbackPriority;
-    doc["schedule_slots_per_day"] = SCHEDULE_SLOTS_PER_DAY;
     doc["pulse_duration"] = pulseDurationMs / 1000;
     doc["cycle_on"] = alarmCycleDurationMs;
     doc["cycle_off"] = alarmCycleIntervalMs;
     doc["timeout_s"] = alarmTimeoutMs / 1000;
 
     JsonArray weekly = doc.createNestedArray("weekly_schedule");
-    for (int day = 0; day < 7; day++) {
-        JsonObject item = weekly.createNestedObject();
-        item["day_index"] = day;
-        JsonArray slots = item.createNestedArray("slots");
-        for (int slot = 0; slot < SCHEDULE_SLOTS_PER_DAY; slot++) {
-            JsonObject slotItem = slots.createNestedObject();
-            slotItem["enabled"] = weeklySchedule[day][slot].enabled;
-            slotItem["arm_time"] = weeklySchedule[day][slot].arm;
-            slotItem["disarm_time"] = weeklySchedule[day][slot].disarm;
+    for (int index = 0; index < 7; index++) {
+        JsonObject dayItem = weekly.createNestedObject();
+        dayItem["day_index"] = index;
+
+        bool firstEnabledFound = false;
+        JsonArray windows = dayItem.createNestedArray("windows");
+        for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY; slotIndex++) {
+            JsonObject slot = windows.createNestedObject();
+            slot["enabled"] = weeklySchedule[index][slotIndex].enabled;
+            slot["arm_time"] = weeklySchedule[index][slotIndex].arm;
+            slot["disarm_time"] = weeklySchedule[index][slotIndex].disarm;
+
+            if (!firstEnabledFound && weeklySchedule[index][slotIndex].enabled) {
+                dayItem["enabled"] = true;
+                dayItem["arm_time"] = weeklySchedule[index][slotIndex].arm;
+                dayItem["disarm_time"] = weeklySchedule[index][slotIndex].disarm;
+                firstEnabledFound = true;
+            }
+        }
+
+        if (!firstEnabledFound) {
+            dayItem["enabled"] = false;
+            dayItem["arm_time"] = weeklySchedule[index][0].arm;
+            dayItem["disarm_time"] = weeklySchedule[index][0].disarm;
         }
     }
 
     JsonArray monthly = doc.createNestedArray("monthly_schedule");
-    for (int day = 0; day < 31; day++) {
-        JsonObject item = monthly.createNestedObject();
-        item["day"] = day + 1;
-        JsonArray slots = item.createNestedArray("slots");
-        for (int slot = 0; slot < SCHEDULE_SLOTS_PER_DAY; slot++) {
-            JsonObject slotItem = slots.createNestedObject();
-            slotItem["enabled"] = monthlySchedule[day][slot].enabled;
-            slotItem["arm_time"] = monthlySchedule[day][slot].arm;
-            slotItem["disarm_time"] = monthlySchedule[day][slot].disarm;
+    for (int index = 0; index < 31; index++) {
+        JsonObject dayItem = monthly.createNestedObject();
+        dayItem["day"] = index + 1;
+
+        bool firstEnabledFound = false;
+        JsonArray windows = dayItem.createNestedArray("windows");
+        for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY; slotIndex++) {
+            JsonObject slot = windows.createNestedObject();
+            slot["enabled"] = monthlySchedule[index][slotIndex].enabled;
+            slot["arm_time"] = monthlySchedule[index][slotIndex].arm;
+            slot["disarm_time"] = monthlySchedule[index][slotIndex].disarm;
+
+            if (!firstEnabledFound && monthlySchedule[index][slotIndex].enabled) {
+                dayItem["enabled"] = true;
+                dayItem["arm_time"] = monthlySchedule[index][slotIndex].arm;
+                dayItem["disarm_time"] = monthlySchedule[index][slotIndex].disarm;
+                firstEnabledFound = true;
+            }
+        }
+
+        if (!firstEnabledFound) {
+            dayItem["enabled"] = false;
+            dayItem["arm_time"] = monthlySchedule[index][0].arm;
+            dayItem["disarm_time"] = monthlySchedule[index][0].disarm;
         }
     }
 
@@ -1332,10 +1173,6 @@ void handleScheduleUpdateAPI() {
     if (!requireControlAuth()) return;
     if (server.method() != HTTP_POST) {
         server.send(405, "text/plain", "Method Not Allowed");
-        return;
-    }
-    if (!spiffsReady) {
-        server.send(503, "text/plain", "SPIFFS indisponivel; agendamento nao pode ser salvo");
         return;
     }
 
@@ -1360,54 +1197,84 @@ void handleScheduleUpdateAPI() {
     }
 
     for (int index = 0; index < 7 && index < (int)weekly.size(); index++) {
-        JsonObject item = weekly[index];
-        JsonArray slots = item["slots"].as<JsonArray>();
-        if (slots.isNull()) continue;
-        for (int slot = 0; slot < SCHEDULE_SLOTS_PER_DAY && slot < (int)slots.size(); slot++) {
-            JsonObject slotItem = slots[slot];
-            String arm = String((const char*)(slotItem["arm_time"] | armTime));
-            String disarm = String((const char*)(slotItem["disarm_time"] | disarmTime));
+        JsonObject dayItem = weekly[index].as<JsonObject>();
+        JsonArray windows = dayItem["windows"].as<JsonArray>();
+        setDayScheduleDefault(weeklySchedule[index], false, armTime, disarmTime);
+
+        if (!windows.isNull()) {
+            for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY && slotIndex < (int)windows.size(); slotIndex++) {
+                JsonObject slotObj = windows[slotIndex].as<JsonObject>();
+                bool enabled = slotObj["enabled"] | false;
+                String arm = String((const char*)(slotObj["arm_time"] | armTime));
+                String disarm = String((const char*)(slotObj["disarm_time"] | disarmTime));
+                if (!normalizeTimeString(arm) || !normalizeTimeString(disarm)) {
+                    server.send(400, "text/plain", "Horario semanal invalido");
+                    return;
+                }
+
+                weeklySchedule[index][slotIndex].enabled = enabled;
+                strlcpy(weeklySchedule[index][slotIndex].arm, arm.c_str(), sizeof(weeklySchedule[index][slotIndex].arm));
+                strlcpy(weeklySchedule[index][slotIndex].disarm, disarm.c_str(), sizeof(weeklySchedule[index][slotIndex].disarm));
+            }
+        } else {
+            bool enabled = dayItem["enabled"] | false;
+            String arm = String((const char*)(dayItem["arm_time"] | armTime));
+            String disarm = String((const char*)(dayItem["disarm_time"] | disarmTime));
             if (!normalizeTimeString(arm) || !normalizeTimeString(disarm)) {
                 server.send(400, "text/plain", "Horario semanal invalido");
                 return;
             }
-            weeklySchedule[index][slot].enabled = slotItem["enabled"] | false;
-            strlcpy(weeklySchedule[index][slot].arm, arm.c_str(), sizeof(weeklySchedule[index][slot].arm));
-            strlcpy(weeklySchedule[index][slot].disarm, disarm.c_str(), sizeof(weeklySchedule[index][slot].disarm));
+
+            weeklySchedule[index][0].enabled = enabled;
+            strlcpy(weeklySchedule[index][0].arm, arm.c_str(), sizeof(weeklySchedule[index][0].arm));
+            strlcpy(weeklySchedule[index][0].disarm, disarm.c_str(), sizeof(weeklySchedule[index][0].disarm));
         }
     }
 
     for (int index = 0; index < 31 && index < (int)monthly.size(); index++) {
-        JsonObject item = monthly[index];
-        JsonArray slots = item["slots"].as<JsonArray>();
-        if (slots.isNull()) continue;
-        for (int slot = 0; slot < SCHEDULE_SLOTS_PER_DAY && slot < (int)slots.size(); slot++) {
-            JsonObject slotItem = slots[slot];
-            String arm = String((const char*)(slotItem["arm_time"] | armTime));
-            String disarm = String((const char*)(slotItem["disarm_time"] | disarmTime));
+        JsonObject dayItem = monthly[index].as<JsonObject>();
+        JsonArray windows = dayItem["windows"].as<JsonArray>();
+        setDayScheduleDefault(monthlySchedule[index], false, armTime, disarmTime);
+
+        if (!windows.isNull()) {
+            for (int slotIndex = 0; slotIndex < MAX_WINDOWS_PER_DAY && slotIndex < (int)windows.size(); slotIndex++) {
+                JsonObject slotObj = windows[slotIndex].as<JsonObject>();
+                bool enabled = slotObj["enabled"] | false;
+                String arm = String((const char*)(slotObj["arm_time"] | armTime));
+                String disarm = String((const char*)(slotObj["disarm_time"] | disarmTime));
+                if (!normalizeTimeString(arm) || !normalizeTimeString(disarm)) {
+                    server.send(400, "text/plain", "Horario mensal invalido");
+                    return;
+                }
+
+                monthlySchedule[index][slotIndex].enabled = enabled;
+                strlcpy(monthlySchedule[index][slotIndex].arm, arm.c_str(), sizeof(monthlySchedule[index][slotIndex].arm));
+                strlcpy(monthlySchedule[index][slotIndex].disarm, disarm.c_str(), sizeof(monthlySchedule[index][slotIndex].disarm));
+            }
+        } else {
+            bool enabled = dayItem["enabled"] | false;
+            String arm = String((const char*)(dayItem["arm_time"] | armTime));
+            String disarm = String((const char*)(dayItem["disarm_time"] | disarmTime));
             if (!normalizeTimeString(arm) || !normalizeTimeString(disarm)) {
                 server.send(400, "text/plain", "Horario mensal invalido");
                 return;
             }
-            monthlySchedule[index][slot].enabled = slotItem["enabled"] | false;
-            strlcpy(monthlySchedule[index][slot].arm, arm.c_str(), sizeof(monthlySchedule[index][slot].arm));
-            strlcpy(monthlySchedule[index][slot].disarm, disarm.c_str(), sizeof(monthlySchedule[index][slot].disarm));
+
+            monthlySchedule[index][0].enabled = enabled;
+            strlcpy(monthlySchedule[index][0].arm, arm.c_str(), sizeof(monthlySchedule[index][0].arm));
+            strlcpy(monthlySchedule[index][0].disarm, disarm.c_str(), sizeof(monthlySchedule[index][0].disarm));
         }
     }
 
     sanitizeSchedules();
     shouldSaveConfig = true;
-    if (!saveConfig()) {
-        addEventLog("Falha ao persistir agendamento via web");
-        server.send(500, "text/plain", "Falha ao salvar agendamento no SPIFFS");
-        return;
-    }
+    saveConfig();
     addEventLog("Agendamento semanal/mensal atualizado via web");
     server.send(200, "text/plain", "SCHEDULE UPDATED");
 }
 
 void handleDiagAPI() {
-    DynamicJsonDocument doc(2048);
+        DynamicJsonDocument doc(1024);
         doc["fw_version"] = FW_VERSION;
         doc["uptime_ms"] = millis();
         doc["free_heap"] = ESP.getFreeHeap();
@@ -1417,10 +1284,6 @@ void handleDiagAPI() {
         doc["ip"] = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "0.0.0.0";
         doc["reset_reason"] = getResetReasonText();
         doc["alarm_armed"] = alarmSystemArmed;
-        doc["schedule_expected_armed"] = scheduleExpectedArmed;
-        doc["schedule_state_matching"] = isScheduleStateMatching();
-        doc["active_schedule_day"] = activeScheduleDay;
-        doc["active_schedule_slot"] = activeScheduleSlotIndex >= 0 ? activeScheduleSlotIndex + 1 : 0;
         doc["alarm_triggered"] = alarmTriggered;
         doc["pulse_active"] = pulseActive;
         doc["alarm_test_active"] = alarmTestActive;
@@ -1444,7 +1307,7 @@ void handleDiagAPI() {
 }
 
 void handleEventsAPI() {
-    DynamicJsonDocument doc(12288);
+        DynamicJsonDocument doc(4096);
         JsonArray events = doc.createNestedArray("events");
 
         for (int i = eventLogCount - 1; i >= 0; i--) {
@@ -1459,42 +1322,6 @@ void handleEventsAPI() {
         serializeJson(doc, jsonResponse);
     setNoCacheHeaders();
         server.send(200, "application/json", jsonResponse);
-}
-
-void handleHealthAPI() {
-    StaticJsonDocument<768> doc;
-    int weekDay = -1;
-    int monthDay = -1;
-    doc["ok"] = getCurrentDateParts(weekDay, monthDay) && isScheduleStateMatching();
-    doc["uptime_ms"] = millis();
-    doc["current_time"] = currentTimeFormatted;
-    doc["ntp_valid"] = getCurrentDateParts(weekDay, monthDay);
-    doc["wifi_connected"] = WiFi.status() == WL_CONNECTED;
-    doc["schedule_source"] = activeScheduleSource;
-    doc["schedule_expected_armed"] = scheduleExpectedArmed;
-    doc["internal_armed"] = alarmSystemArmed;
-    doc["state_matching"] = isScheduleStateMatching();
-    doc["active_schedule_day"] = activeScheduleDay;
-    doc["active_schedule_slot"] = activeScheduleSlotIndex >= 0 ? activeScheduleSlotIndex + 1 : 0;
-    doc["active_arm_time"] = activeArmTime;
-    doc["active_disarm_time"] = activeDisarmTime;
-
-    String jsonResponse;
-    serializeJson(doc, jsonResponse);
-    setNoCacheHeaders();
-    server.send(doc["ok"].as<bool>() ? 200 : 503, "application/json", jsonResponse);
-}
-
-void handlePersistentEventsAPI() {
-    if (!sendSpiffsFile(EVENT_LOG_FILE, "application/x-ndjson")) {
-        server.send(404, "text/plain", "Historico persistente ainda nao criado");
-    }
-}
-
-void handleArchivedEventsAPI() {
-    if (!sendSpiffsFile(EVENT_LOG_ARCHIVE_FILE, "application/x-ndjson")) {
-        server.send(404, "text/plain", "Arquivo historico ainda nao criado");
-    }
 }
 
 void handleDiagPage() {
@@ -1604,18 +1431,11 @@ void handleConfigUpdate() {
     if (!requireControlAuth()) return;
 
     if (server.method() == HTTP_POST) {
-        if (!spiffsReady) {
-            server.send(503, "text/plain", "SPIFFS indisponivel; configuracoes nao podem ser salvas");
-            return;
-        }
         
         String newArmTime = server.arg("arm_time");
         if (newArmTime.length() == 5) { newArmTime += ":00"; strlcpy(armTime, newArmTime.c_str(), sizeof(armTime)); }
         String newDisarmTime = server.arg("disarm_time");
         if (newDisarmTime.length() == 5) { newDisarmTime += ":00"; strlcpy(disarmTime, newDisarmTime.c_str(), sizeof(disarmTime)); }
-        fallbackEnabled = server.hasArg("fallback_enabled");
-        fallbackPriority = server.hasArg("fallback_priority");
-        if (!fallbackEnabled) fallbackPriority = false;
         long newDurationSeconds = server.arg("pulse_duration").toInt();
         if (newDurationSeconds > 0) { pulseDurationMs = newDurationSeconds * 1000; }
         alarmCycleDurationMs = server.arg("cycle_on").toInt();
@@ -1624,11 +1444,7 @@ void handleConfigUpdate() {
         sanitizeConfigValues();
 
         shouldSaveConfig = true;
-        if (!saveConfig()) {
-            addEventLog("Falha ao persistir configuracoes via web");
-            server.send(500, "text/plain", "Falha ao salvar configuracoes no SPIFFS");
-            return;
-        }
+        saveConfig();
         server.sendHeader("Location", "/");
         server.send(303, "text/plain", "Settings Updated!");
     } else {
@@ -1693,50 +1509,65 @@ void setup() {
     writeRgbCommonAnode(false, false, false);
 
     // Inicializa SPIFFS e carrega configs
-    if (!SPIFFS.begin(false)) {
-        Serial.println("SPIFFS Mount Failed! Continuing without persistent storage.");
-        addEventLog("SPIFFS indisponivel; dados preservados e persistencia desativada");
+    if (!SPIFFS.begin(true)) {
+        Serial.println("SPIFFS Mount Failed! Attempting Format...");
+        if(SPIFFS.format()){
+            Serial.println("SPIFFS Formatted! Rebooting...");
+            ESP.restart();  
+        } else {
+            Serial.println("SPIFFS Format Failed! Continuing without config file.");
+        }
     } else {
-        spiffsReady = true;
         Serial.println("SPIFFS Mounted Successfully.");
-        eventPersistenceReady = true;
-        addEventLog("Historico persistente iniciado");
     }
     initDefaultSchedules();
-    if (spiffsReady) recoverConfigFiles();
     loadConfig();
     loadAuthConfig();
     Serial.printf("Horario configurado - Armar: %s | Desarmar: %s\n", armTime, disarmTime);
     ticker.attach(0.6, tick);
 
-    // --- WiFiManager e Conexão não bloqueante ---
+    // --- WiFiManager e Conexão ---
+    WiFiManager wifiManager;
     wifiManager.setConfigPortalTimeout(120);
     wifiManager.setAPCallback(configModeCallback); 
     wifiManager.setSaveConfigCallback(saveConfigCallback);
     wifiManager.setConfigPortalBlocking(false);
-    WiFi.mode(WIFI_STA);
-    WiFi.persistent(true);
-    WiFi.setAutoReconnect(true);
+    WiFi.mode(WIFI_STA);    
     wifiManager.autoConnect(WIFI_AP_NAME, WIFI_AP_PASSWORD);
-    wifiDisconnectedSinceMs = 0;
-    lastWifiReconnectAttemptMs = millis();
 
-    if (WiFi.status() == WL_CONNECTED) {
-        addEventLog("Wi-Fi conectado IP=" + WiFi.localIP().toString());
-    } else {
-        addEventLog("Boot finalizado sem Wi-Fi; conexao segue em segundo plano");
+    unsigned long wifiConnectStartMs = millis();
+    bool wifiAlarmLoggedDuringConfig = false;
+    while (WiFi.status() != WL_CONNECTED) {
+        wifiManager.process();
+
+        if (wifiConfigPortalActive && isAnySectorSensorActive()) {
+            requestLcdBacklight(20000);
+            lcdPrintLine(3, "ALERTA SENSOR WIFI");
+
+            if (!wifiAlarmLoggedDuringConfig) {
+                addEventLog("Sensor acionado durante configuracao Wi-Fi");
+                wifiAlarmLoggedDuringConfig = true;
+            }
+        }
+
+        if (millis() - wifiConnectStartMs >= 120000) {
+            Serial.println("Falha na conexão Wi-Fi. Reiniciando...");
+            addEventLog("Falha Wi-Fi no boot, reiniciando");
+            ESP.restart();
+        }
+
+        delay(10);
     }
 
-    if (!wifiConfigPortalActive) {
-        ticker.detach();
-        digitalWrite(BUILTIN_LED, LOW);
-    }
+    wifiConfigPortalActive = false;
+
+    addEventLog("Wi-Fi conectado IP=" + WiFi.localIP().toString());
+
+    ticker.detach();
+    digitalWrite(BUILTIN_LED, LOW); 
     
     // --- mDNS, OTA, NTP (Setup de Comunicação) ---
-    if (WiFi.status() == WL_CONNECTED && MDNS.begin("alarmeesp")) {
-        MDNS.addService("http", "tcp", 80);
-        mdnsStarted = true;
-    }
+    if (MDNS.begin("alarmeesp")) { MDNS.addService("http", "tcp", 80); }
     ArduinoOTA.setHostname(OTA_HOSTNAME); 
     ArduinoOTA.setPassword((const char *)otaLanPassword);
     
@@ -1763,17 +1594,13 @@ void setup() {
         else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
         else if (error == OTA_END_ERROR) Serial.println("End Failed");
         });
-    Serial.println("OTA LAN configurado; inicio apos conexao Wi-Fi");
+    ArduinoOTA.begin();
+    Serial.println("OTA LAN habilitado");
     Serial.printf("OTA LAN Hostname: %s\n", OTA_HOSTNAME);
     Serial.printf("OTA LAN Senha: %s\n", otaLanPassword);
+    addEventLog("OTA LAN pronto host=" + String(OTA_HOSTNAME));
     
-    configTime(
-        BRAZIL_UTC_OFFSET_SECONDS,
-        0,
-        "br.pool.ntp.org",
-        "pool.ntp.org",
-        "time.google.com"
-    );
+    ntp.begin();
 
     // --- Web Server Setup ---
     // OTA web em /update (padrao esperado por ferramentas).
@@ -1784,9 +1611,6 @@ void setup() {
     server.on("/api/config", HTTP_GET, handleConfigAPI);
     server.on("/api/diag", HTTP_GET, handleDiagAPI);
     server.on("/api/events", HTTP_GET, handleEventsAPI);
-    server.on("/api/events/history", HTTP_GET, handlePersistentEventsAPI);
-    server.on("/api/events/archive", HTTP_GET, handleArchivedEventsAPI);
-    server.on("/api/health", HTTP_GET, handleHealthAPI);
     server.on("/api/pulse", HTTP_GET, handleManualPulse);
     server.on("/api/test-sector", HTTP_GET, handleSectorTest);
     server.on("/api/alarm-test", HTTP_GET, handleManualAlarmTest);
@@ -1794,7 +1618,9 @@ void setup() {
     server.on("/api/schedule", HTTP_POST, handleScheduleUpdateAPI);
     server.on("/diag", HTTP_GET, handleDiagPage);
 
-    Serial.println("Servidor web configurado; inicio apos conexao Wi-Fi");
+    server.begin();
+    Serial.println("Web Server Iniciado.");
+    addEventLog("Servidor web iniciado");
     updateLcdStatus();
     updateRgbIndicator(millis());
 }
@@ -1804,14 +1630,12 @@ void setup() {
 
 void loop() {
     // Funções de serviço
-    wifiManager.process();
-    if (otaStarted) ArduinoOTA.handle();
-    if (webServerStarted) server.handleClient();
+    ArduinoOTA.handle();
+    server.handleClient();
     // CORREÇÃO FINAL: Revertido para MDNS.update() devido à sua versão do ESP32 core.
    // MDNS.update(); 
 
     unsigned long currentMillis = millis(); 
-    ensureWifiConnection(currentMillis);
 
     // --- 0. BOTÃO FÍSICO RESET WI-FI (GPIO14, pressão longa) ---
     bool wifiResetPressed = (digitalRead(WIFI_RESET_BUTTON_PIN) == LOW);
@@ -1957,50 +1781,43 @@ void loop() {
         lastCheck = currentMillis;
         saveConfig();     
 
-        time_t now = time(nullptr);
-        if (now >= MIN_VALID_EPOCH) {
-            struct tm localTm;
-            localtime_r(&now, &localTm);
-            char timeBuffer[9];
-            strftime(timeBuffer, sizeof(timeBuffer), "%H:%M:%S", &localTm);
-            currentTimeFormatted = timeBuffer;
-        } else {
-            currentTimeFormatted = "--:--:--";
-        }
+        ntp.update();
+        currentTimeFormatted = ntp.getFormattedTime();
         selectActiveSchedule();
         updateLcdStatus();
 
-        String currentMinute = currentTimeFormatted.substring(0, 5);
-        bool scheduleStartsNow = activeScheduleStartsAtMinute(currentMinute);
-        bool insideArmedWindow = isInsideActiveSchedule(currentTimeFormatted);
-        scheduleExpectedArmed = insideArmedWindow;
-        
-        // 3a. LÓGICA DE INÍCIO DE PULSO/ARMA (Manual ou Agendado)
-        if (!pulseActive) {
-            if (scheduleStartsNow && !alarmSystemArmed && !currentMinute.equals(lastArmTriggerMinute)) {
-                lastArmTriggerMinute = currentMinute;
-                
-                pulseActive = true;
-                pulseStartTime = currentMillis;
-                lastScheduleCommandMs = currentMillis;
-                digitalWrite(RELAY_PULSE_PIN, HIGH);    
-                
-                alarmSystemArmed = true;    
-                
-                // Reset/Desarme de segurança
-                clearViolationState();
-                alarmTriggered = false;
-                waitSensorsNormalizationAfterAck = false;
-                digitalWrite(RELAY_ALARM_PIN, LOW);  
-                alarmBlinkState = LOW;
-                addEventLog("ARMAR agendado: " + activeScheduleContext());
-            }
+        bool insideArmedWindow = isInsideAnyArmedWindow(currentTimeFormatted, activeScheduleWindows, activeScheduleWindowCount);
+
+        if (!scheduleStateInitialized) {
+            scheduleStateInitialized = true;
+            previousInsideArmedWindow = insideArmedWindow;
+            alarmSystemArmed = insideArmedWindow;
+            clearViolationState();
+            alarmTriggered = false;
+            waitSensorsNormalizationAfterAck = false;
+            digitalWrite(RELAY_ALARM_PIN, LOW);
+            alarmBlinkState = LOW;
+            addEventLog("Agenda sincronizada no boot sem pulso GPIO4: " + String(insideArmedWindow ? "ARMADO" : "DESARMADO"));
         }
-        if (!scheduleStartsNow) {
-            lastArmTriggerMinute = "";
+
+        // 3a. PULSO DE ARMAR AO ENTRAR EM UMA JANELA SEMANAL/MENSAL
+        if (insideArmedWindow != previousInsideArmedWindow && insideArmedWindow && !pulseActive) {
+            previousInsideArmedWindow = true;
+            pulseActive = true;
+            pulseStartTime = currentMillis;
+            digitalWrite(RELAY_PULSE_PIN, HIGH);
+
+            alarmSystemArmed = true;
+
+            clearViolationState();
+            alarmTriggered = false;
+            waitSensorsNormalizationAfterAck = false;
+            digitalWrite(RELAY_ALARM_PIN, LOW);
+            alarmBlinkState = LOW;
+            addEventLog("ARMAR agendado (" + String(activeScheduleSource) + "): pulso GPIO4 iniciado");
         }
         
-        // 3b. LÓGICA DE FIM DE PULSO/DESARME (Manual ou Agendado)
+        // 3b. FIM DO PULSO GPIO4
         if (pulseActive) {
             if (currentMillis - pulseStartTime >= pulseDurationMs) {     
                 
@@ -2010,40 +1827,20 @@ void loop() {
             }
         }
 
-        // 3c. LÓGICA ROBUSTA DE DESARME POR JANELA HORÁRIA
-        if (!insideArmedWindow) {
-            bool hadAnyActiveState = alarmSystemArmed || alarmTriggered || pulseActive;
-            
-            // DESARMA TUDO
-            alarmSystemArmed = false;     
+        // 3c. PULSO DE DESARMAR AO SAIR DE UMA JANELA SEMANAL/MENSAL
+        if (insideArmedWindow != previousInsideArmedWindow && !insideArmedWindow && !pulseActive) {
+            previousInsideArmedWindow = false;
+            alarmSystemArmed = false;
             clearViolationState();
             alarmTriggered = false;
             waitSensorsNormalizationAfterAck = false;
-            
-            // Garante que ambos os relés estejam DESLIGADOS
-            digitalWrite(RELAY_PULSE_PIN, LOW);  
-            digitalWrite(RELAY_ALARM_PIN, LOW);  
-            
-            pulseActive = false;    
+            digitalWrite(RELAY_ALARM_PIN, LOW);
             alarmBlinkState = LOW;
 
-            if (hadAnyActiveState) {
-                lastScheduleCommandMs = currentMillis;
-                addEventLog("DESARME por janela horaria: " + activeScheduleContext());
-            }
-        }
-
-        bool commandGraceElapsed = currentMillis - lastScheduleCommandMs >= (unsigned long)(pulseDurationMs + 2000);
-        if (commandGraceElapsed) {
-            bool stateMatches = isScheduleStateMatching();
-            if (!scheduleMatchStateKnown || stateMatches != lastScheduleMatchState) {
-                scheduleMatchStateKnown = true;
-                lastScheduleMatchState = stateMatches;
-                String detail = activeScheduleContext()
-                    + " esperado=" + String(scheduleExpectedArmed ? "armado" : "desarmado")
-                    + " interno=" + String(alarmSystemArmed ? "armado" : "desarmado");
-                addEventLog(String(stateMatches ? "AGENDA OK: " : "DIVERGENCIA AGENDA: ") + detail);
-            }
+            pulseActive = true;
+            pulseStartTime = currentMillis;
+            digitalWrite(RELAY_PULSE_PIN, HIGH);
+            addEventLog("DESARMAR agendado (" + String(activeScheduleSource) + "): pulso GPIO4 iniciado");
         }
     }
 
